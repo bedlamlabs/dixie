@@ -1,0 +1,1886 @@
+{
+  "project": "dixie",
+  "purpose": "Capability map of @bedlamlabs/dixie, a DOM-level CLI browser and library for AI agents. Read the section for your task instead of searching the code; each names the files, functions, flow, tests and hazards. Checked by tests/playbook.test.ts.",
+  "sections": [
+    {
+      "id": "cli-commands",
+      "title": "CLI argument parsing and command dispatch",
+      "summary": "How `dixie <command> <url> [flags]` reaches a command: bin/dixie.cjs runs the bundled dist/dixie.mjs (or tsx on bin/dixie.ts), parseArgs builds ParsedArgs, dispatch lazily imports the command module from COMMAND_LOADERS and calls its execute(args).",
+      "files": [
+        {
+          "path": "bin/dixie.cjs",
+          "symbols": [
+            "dixie.mjs",
+            "existsSync(bundle)",
+            "tsxBin"
+          ],
+          "role": "npm bin shim: prefers dist/dixie.mjs in-process, falls back to tsx + bin/dixie.ts"
+        },
+        {
+          "path": "bin/dixie.ts",
+          "symbols": [
+            "parseArgs",
+            "dispatch",
+            "formatOutput",
+            "writeStdout",
+            "process.exit"
+          ],
+          "role": "entry: parse, dispatch, write output/data/errors, exit with exitCode"
+        },
+        {
+          "path": "src/cli/index.ts",
+          "symbols": [
+            "COMMAND_LOADERS",
+            "parseArgs",
+            "dispatch",
+            "UNKNOWN_COMMAND",
+            "COMMAND_ERROR"
+          ],
+          "role": "flag parsing and the command registry"
+        },
+        {
+          "path": "src/cli/types.ts",
+          "symbols": [
+            "ParsedArgs",
+            "CommandResult",
+            "DixieConfig"
+          ],
+          "role": "argument, result and per-domain config types"
+        },
+        {
+          "path": "src/cli/format.ts",
+          "symbols": [
+            "formatOutput"
+          ],
+          "role": "json / yaml / markdown / csv output; json is colourised only on a TTY"
+        },
+        {
+          "path": "src/cli/commands/meta.ts",
+          "symbols": [
+            "parseMeta",
+            "collectMetadata",
+            "execute"
+          ],
+          "role": "meta command: [data-meta] contract extraction (--key, --validate)"
+        },
+        {
+          "path": "src/cli/commands/init.ts",
+          "symbols": [
+            "scaffoldInit"
+          ],
+          "role": "init: scaffold a .dixie/ config directory"
+        },
+        {
+          "path": "src/cli/commands/inspect.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "stub command (README: Stub)"
+        },
+        {
+          "path": "src/cli/commands/component.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "stub command (README: Stub)"
+        },
+        {
+          "path": "src/cli/commands/fidelity.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "stub command (README: Stub)"
+        },
+        {
+          "path": "src/cli/commands/lighthouse.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "stub command (README: Stub)"
+        }
+      ],
+      "flow": [
+        "bin/dixie.cjs: if dist/dixie.mjs exists, import() it in-process; else execFileSync node <tsx cli.mjs> bin/dixie.ts with argv.",
+        "bin/dixie.ts: parseArgs(process.argv.slice(2)).",
+        "src/cli/index.ts parseArgs: --version/--help only as argv[0]; first positional is a command if in COMMAND_LOADERS, an http(s)/data: URL means command render; defaults format json, timeout 5000, selectorStrategy css, samples 100.",
+        "dispatch: --version returns VERSION from src/index.ts; unknown command returns exitCode 3 UNKNOWN_COMMAND; else await COMMAND_LOADERS[cmd]() and call mod.execute(args); a module without execute returns a {status: stub} result; a throw returns exitCode 1 COMMAND_ERROR.",
+        "bin/dixie.ts writes result.output, else formatOutput(result.data), else formatOutput({errors}); waits for the stdout write callback, then process.exit(result.exitCode ?? 0)."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Register a new command with a literal import in COMMAND_LOADERS; computed import paths break the single-file esbuild bundle.",
+        "Flags must be added to both parseArgs and ParsedArgs; a flag parseArgs does not know lands in args.rest silently.",
+        "Keep process.exit after the flushed write: page handles can keep the loop alive; the write callback wait prevents truncated stdout."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-cli-commands.vitest.ts src/5edd-readme-table.vitest.ts src/cli/commands/links-command.vitest.ts",
+        "files": [
+          "src/5edd-cli-commands.vitest.ts",
+          "src/5edd-readme-table.vitest.ts",
+          "src/cli/commands/links-command.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "New or changed command is reachable through `node bin/dixie.cjs <cmd>` after `npm run build:cli` (the bin prefers dist/).",
+        "README command table updated; src/5edd-readme-table.vitest.ts passes."
+      ],
+      "production_verification": [
+        "npm run build:cli, then: node bin/dixie.cjs render 'data:text/html,<h1>Hi</h1>' --no-js prints JSON with url, title, meta, headings, text, links, buttons, forms, images, structure.",
+        "node bin/dixie.cjs nosuch prints {\"errors\":[{\"code\":\"UNKNOWN_COMMAND\",...}]} with exit code 3."
+      ],
+      "common_fixes": [
+        "Command works under tsx but not via the bin: dist/dixie.mjs is stale; run npm run build:cli.",
+        "README says a command is Full but the CLI says UNKNOWN_COMMAND: it is missing from COMMAND_LOADERS."
+      ],
+      "hazards": [
+        "snapshot, mock-record and mock-replay have modules under src/cli/commands/ and are listed Full in the README, but are NOT in COMMAND_LOADERS: `dixie snapshot` exits 3 UNKNOWN_COMMAND (checked 2026-12-01).",
+        "VERSION in src/index.ts is '3.0.0' while package.json is 0.4.0; --version prints 3.0.0.",
+        "packages/dixie/bin/dixie.ts is an older copy of bin/dixie.ts (no flushed write, no formatOutput); nothing in the root package.json points at it.",
+        "--har, --out, --parallel, --verbose, --bail, --no-color are parsed but only some commands read them (args.harFile is read only by mock-replay, which is unregistered)."
+      ],
+      "neighbours": [
+        {
+          "id": "render-pipeline",
+          "contract": "most commands call renderUrl(url, {token, timeout, noJs, userAgent}) and read RenderResult.document."
+        },
+        {
+          "id": "collectors-and-library-bundle",
+          "contract": "collector commands turn a rendered document into JSON via collect* functions."
+        },
+        {
+          "id": "assertions-and-test-runner",
+          "contract": "run, diff and bench commands live there."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "render-pipeline",
+      "title": "Render pipeline (renderUrl)",
+      "summary": "renderUrl turns a URL into a live DOM: resolve per-domain config, acquire a token, optionally rewrite to an SSR endpoint, fetch HTML, build a VM context, install the same-origin passthrough, parse head/body, preseed storage, run scripts, flush React until stable, collect.",
+      "files": [
+        {
+          "path": "src/cli/commands/render.ts",
+          "symbols": [
+            "renderUrl",
+            "RenderOptions",
+            "RenderResult",
+            "execute",
+            "setPassthrough",
+            "flushReactRender",
+            "collectPage",
+            "ssrEndpoint",
+            "preseed"
+          ],
+          "role": "the pipeline and the render command"
+        },
+        {
+          "path": "src/execution/event-loop-flush.ts",
+          "symbols": [
+            "flushReactRender",
+            "FlushOptions",
+            "stableRounds",
+            "timeoutMs"
+          ],
+          "role": "polls DOM element count until stable for stableRounds or timeoutMs"
+        },
+        {
+          "path": "src/interaction/waitForSettle.ts",
+          "symbols": [
+            "waitForSettle",
+            "WaitForSettleOptions"
+          ],
+          "role": "settle helper used by interaction paths"
+        },
+        {
+          "path": "src/render/RenderContext.ts",
+          "symbols": [
+            "RenderContext",
+            "setContent",
+            "navigate",
+            "diagnose",
+            "destroy"
+          ],
+          "role": "in-process render context for static HTML with mock routes (agent API, not the CLI path)"
+        },
+        {
+          "path": "src/render/RenderHarness.ts",
+          "symbols": [
+            "RenderHarness",
+            "renderHTML",
+            "renderRoute",
+            "smokeTest"
+          ],
+          "role": "convenience wrapper over RenderContext"
+        },
+        {
+          "path": "src/render/index.ts",
+          "symbols": [
+            "RenderContext",
+            "RenderHarness"
+          ],
+          "role": "barrel"
+        }
+      ],
+      "flow": [
+        "renderUrl: unless url is data:, resolveConfig(url, cwd, configPath) (errors swallowed unless --config given).",
+        "Token: options.token, else new TokenAcquisition(config.auth).acquire(); a mock-source result records meta auth failed and continues.",
+        "If config.spa.ssrEndpoint: fetchUrl = <endpoint>?path=<pathname+search>, ssrActive = true (scripts are then skipped).",
+        "HTML: data:text/html, is decoded inline; other data: is empty; else global fetch with User-Agent (options.userAgent ?? DEFAULT_USER_AGENT), wrapped by harRecorder when given.",
+        "createVmContext({timeout: options.timeout ?? 5000, url, harRecorder}); unless data: or SSR, ctx.mockFetch.setPassthrough(origin) and setPassthrough(\"/\") forward in-page calls to the real server with Authorization: Bearer <token>.",
+        "Regex-extract <head>/<body>/<title> and assign innerHTML (whole HTML goes to body if no <body>).",
+        "Preseed config.preseed.localStorage/sessionStorage; the value {{token}} is replaced with the token.",
+        "noJs or SSR: remove all <script>. Else loadScripts(ctx, {baseUrl, token, deadline: now + timeout, suppressErrors}) with unhandledRejection/uncaughtException captured as SCRIPT_ASYNC_ERROR.",
+        "flushReactRender(document, {stableRounds: 3, waitForSelector: spa.mountSelector or #root > * / #app > * if present}).",
+        "execute: collectPage(document, meta, errors) -> formatOutput -> result.dispose() clears page timers."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Always call RenderResult.dispose() after collecting, or page intervals keep the process alive.",
+        "Registered MockFetch routes and passthroughs must keep precedence over LiveFetch (see fetch-and-live-network).",
+        "The default timeout is 5000 ms in three places (parseArgs, renderUrl, createVmContext); change them together."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-render-hardening.vitest.ts src/cli/commands/render-settle.vitest.ts src/triage-2026-03-10.vitest.ts",
+        "files": [
+          "src/5edd-render-hardening.vitest.ts",
+          "src/cli/commands/render-settle.vitest.ts",
+          "src/triage-2026-03-10.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "A data: URL fixture renders with the expected PageContent keys, and the render tests pass.",
+        "No new open handles: the CLI exits promptly after output."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs render 'data:text/html,<html><head><title>T</title></head><body><h1>Hi</h1></body></html>' --no-js returns title T and headings [{level:1,text:Hi}].",
+        "For script execution, drop --no-js and use an inline script in the data: URL that writes to the DOM; check the written text appears in text."
+      ],
+      "common_fixes": [
+        "SPA renders the login page: add a .dixie/<domain>.ts config with auth and preseed, or pass --token.",
+        "Render hangs past output: something skipped dispose(), or a handle dispose cannot reach; process.exit in bin/dixie.ts is the backstop."
+      ],
+      "hazards": [
+        "The links command calls renderUrl with noJs: true always and never calls dispose() (harmless without scripts).",
+        "head/body extraction is regex-based (greedy), not the HTML parser on the full document.",
+        "scriptsExecuted is 1 when loadScripts returned no errors, else 0: a count of success, not of scripts."
+      ],
+      "neighbours": [
+        {
+          "id": "script-execution-and-vm",
+          "contract": "createVmContext provides document, sandbox, mockFetch, liveFetch, dispose."
+        },
+        {
+          "id": "module-and-script-loading",
+          "contract": "loadScripts executes page scripts before the deadline."
+        },
+        {
+          "id": "auth-config-and-redaction",
+          "contract": "resolveConfig and TokenAcquisition supply config and token."
+        },
+        {
+          "id": "collectors-and-library-bundle",
+          "contract": "collectPage builds the render output."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "html-parser-and-dom-nodes",
+      "title": "HTML parser, serializer and DOM node tree",
+      "summary": "Dixie builds its own DOM: HTMLTokenizer and parseHTML turn markup into Node objects (Document, Element, Text, Comment, form elements), serializeHTML goes back; collections, DOMParser, NodeFilter and TreeWalk support traversal.",
+      "files": [
+        {
+          "path": "src/parser/HTMLTokenizer.ts",
+          "symbols": [
+            "Token",
+            "StartTagToken"
+          ],
+          "role": "tokenizer"
+        },
+        {
+          "path": "src/parser/HTMLParser.ts",
+          "symbols": [
+            "parseHTML",
+            "isVoidElement"
+          ],
+          "role": "tokens to nodes under a Document"
+        },
+        {
+          "path": "src/parser/HTMLSerializer.ts",
+          "symbols": [
+            "serializeHTML"
+          ],
+          "role": "nodes to markup (innerHTML/outerHTML)"
+        },
+        {
+          "path": "src/parser/index.ts",
+          "symbols": [
+            "parseHTML",
+            "serializeHTML"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/index.ts",
+          "symbols": [
+            "export function parseHTML",
+            "_parseHTMLInternal"
+          ],
+          "role": "public parseHTML: without a document it creates one and appends nodes to doc.body"
+        },
+        {
+          "path": "src/nodes/Node.ts",
+          "symbols": [
+            "Node"
+          ],
+          "role": "base node"
+        },
+        {
+          "path": "src/nodes/Element.ts",
+          "symbols": [
+            "Element"
+          ],
+          "role": "element, attributes, innerHTML, querySelector"
+        },
+        {
+          "path": "src/nodes/Document.ts",
+          "symbols": [
+            "Document"
+          ],
+          "role": "document, createElement factory"
+        },
+        {
+          "path": "src/nodes/DocumentFragment.ts",
+          "symbols": [
+            "DocumentFragment"
+          ],
+          "role": "fragment"
+        },
+        {
+          "path": "src/nodes/Text.ts",
+          "symbols": [
+            "Text"
+          ],
+          "role": "text node"
+        },
+        {
+          "path": "src/nodes/Comment.ts",
+          "symbols": [
+            "Comment"
+          ],
+          "role": "comment node"
+        },
+        {
+          "path": "src/nodes/Attr.ts",
+          "symbols": [
+            "Attr"
+          ],
+          "role": "attribute node"
+        },
+        {
+          "path": "src/nodes/NodeList.ts",
+          "symbols": [
+            "NodeList"
+          ],
+          "role": "node list"
+        },
+        {
+          "path": "src/nodes/TreeWalk.ts",
+          "symbols": [
+            "export"
+          ],
+          "role": "cached tree walking, imported by Document, Element and DocumentFragment"
+        },
+        {
+          "path": "src/nodes/HTMLInputElement.ts",
+          "symbols": [
+            "HTMLInputElement"
+          ],
+          "role": "form element"
+        },
+        {
+          "path": "src/nodes/HTMLSelectElement.ts",
+          "symbols": [
+            "HTMLSelectElement"
+          ],
+          "role": "form element"
+        },
+        {
+          "path": "src/nodes/HTMLTextAreaElement.ts",
+          "symbols": [
+            "HTMLTextAreaElement"
+          ],
+          "role": "form element"
+        },
+        {
+          "path": "src/nodes/HTMLFormElement.ts",
+          "symbols": [
+            "HTMLFormElement"
+          ],
+          "role": "form element"
+        },
+        {
+          "path": "src/nodes/HTMLOptionElement.ts",
+          "symbols": [
+            "HTMLOptionElement"
+          ],
+          "role": "form element"
+        },
+        {
+          "path": "src/nodes/HTMLButtonElement.ts",
+          "symbols": [
+            "HTMLButtonElement"
+          ],
+          "role": "form element"
+        },
+        {
+          "path": "src/nodes/HTMLLabelElement.ts",
+          "symbols": [
+            "HTMLLabelElement"
+          ],
+          "role": "form element"
+        },
+        {
+          "path": "src/collections/NamedNodeMap.ts",
+          "symbols": [
+            "NamedNodeMap"
+          ],
+          "role": "attributes collection (proxy for DOMPurify compat)"
+        },
+        {
+          "path": "src/collections/DOMTokenList.ts",
+          "symbols": [
+            "DOMTokenList"
+          ],
+          "role": "classList"
+        },
+        {
+          "path": "src/collections/HTMLCollection.ts",
+          "symbols": [
+            "HTMLCollection"
+          ],
+          "role": "live collection"
+        },
+        {
+          "path": "src/browser/DOMParser.ts",
+          "symbols": [
+            "DOMParser"
+          ],
+          "role": "DOMParser global"
+        },
+        {
+          "path": "src/browser/NodeFilter.ts",
+          "symbols": [
+            "NodeFilter"
+          ],
+          "role": "NodeFilter constants"
+        }
+      ],
+      "flow": [
+        "parseHTML(html, document?) in src/index.ts: no document -> new Document(), parse, append each node to doc.body, return doc.",
+        "src/parser/HTMLParser.ts parseHTML tokenizes with HTMLTokenizer and builds nodes owned by the given Document.",
+        "Element.innerHTML setter parses with the same parser; getters use serializeHTML."
+      ],
+      "tables": [],
+      "guardrails": [
+        "The library parseHTML always appends to body: a full HTML document string ends up nested under body. Scout relies on this behaviour; see collectors-and-library-bundle.",
+        "Keep exports of Node/Element/Document stable: they are in the library bundle."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-dom.vitest.ts src/nodes/TreeWalk.vitest.ts",
+        "files": [
+          "src/5edd-dom.vitest.ts",
+          "src/nodes/TreeWalk.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "DOM tests pass and a parse/serialize round trip of the fixture HTML is unchanged."
+      ],
+      "production_verification": [
+        "node --input-type=module -e \"const m=await import('./dist/dixie-lib.mjs'); console.log(m.parseHTML('<p>a</p>').body.innerHTML)\" prints <p>a</p> (after npm run build:lib)."
+      ],
+      "common_fixes": [
+        "A query misses nodes after a mutation: check the TreeWalk cache invalidation in src/nodes/TreeWalk.ts (UNVERIFIED which mutations invalidate it)."
+      ],
+      "hazards": [
+        "Commit 7845e03 consolidated the tree-walk cache for performance; stale-cache bugs show up as wrong query results, not errors."
+      ],
+      "neighbours": [
+        {
+          "id": "selectors-and-queries",
+          "contract": "querySelector* walk this tree with the selector engine."
+        },
+        {
+          "id": "observers-and-css",
+          "contract": "mutations trigger MutationObserver records."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "selectors-and-queries",
+      "title": "CSS selector engine and testing-library style queries",
+      "summary": "parseSelector turns a selector into a SelectorList AST; matchesSelector and querySelectorAllElements evaluate it. getByTestId/getByRole/getByLabel and the query command build on top.",
+      "files": [
+        {
+          "path": "src/selectors/SelectorParser.ts",
+          "symbols": [
+            "SelectorList",
+            "ComplexSelector"
+          ],
+          "role": "selector parser"
+        },
+        {
+          "path": "src/selectors/SelectorMatcher.ts",
+          "symbols": [
+            "matchesSelector",
+            "querySelectorAllElements",
+            "querySelectorFirstElement",
+            "_fastQueryAll"
+          ],
+          "role": "matching and fast paths"
+        },
+        {
+          "path": "src/selectors/index.ts",
+          "symbols": [
+            "parseSelector"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/queries/test-id.ts",
+          "symbols": [
+            "getByTestId",
+            "getAllByTestId"
+          ],
+          "role": "data-testid queries"
+        },
+        {
+          "path": "src/queries/role.ts",
+          "symbols": [
+            "getByRole",
+            "getAllByRole",
+            "RoleOptions"
+          ],
+          "role": "ARIA role queries"
+        },
+        {
+          "path": "src/queries/label.ts",
+          "symbols": [
+            "getByLabel",
+            "getAllByLabel"
+          ],
+          "role": "label queries"
+        },
+        {
+          "path": "src/cli/commands/query.ts",
+          "symbols": [
+            "selectorStrategy",
+            "execute"
+          ],
+          "role": "query command: css, testId, role, label strategies, --text filter"
+        }
+      ],
+      "flow": [
+        "query command: renderUrl, then switch(args.selectorStrategy) to getAllByTestId / getAllByRole / getAllByLabel or document.querySelectorAll(selector).",
+        "querySelectorAll -> querySelectorAllElements(root, parseSelector(sel)) -> matchesSelector per candidate."
+      ],
+      "tables": [],
+      "guardrails": [
+        "parseSelector and matchesSelector are used by collectStaticPage for contextFilter/excludeContext: selector behaviour changes reach Scout."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-dom.vitest.ts src/collectors/static-page.vitest.ts",
+        "files": [
+          "src/5edd-dom.vitest.ts",
+          "src/collectors/static-page.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "Selector change covered by a test on a parsed fixture."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs query 'data:text/html,<ul><li class=a>1</li><li>2</li></ul>' 'li.a' --no-js returns count 1."
+      ],
+      "common_fixes": [
+        "Unsupported pseudo-class throws or never matches: add it in SelectorParser and SelectorMatcher together."
+      ],
+      "hazards": [
+        "Supported pseudo-class list is not documented here: UNVERIFIED; read SelectorMatcher before promising support."
+      ],
+      "neighbours": [
+        {
+          "id": "html-parser-and-dom-nodes",
+          "contract": "queries walk the node tree."
+        },
+        {
+          "id": "collectors-and-library-bundle",
+          "contract": "static-page collectors use parseSelector/matchesSelector."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "script-execution-and-vm",
+      "title": "Script execution sandbox (vm context) and hardening",
+      "summary": "createVmContext builds a DixieEnvironment, a node:vm context with browser globals, MockFetch, optional LiveFetch and HAR wrapping, and runs code with a per-script timeout. It is NOT a security boundary.",
+      "files": [
+        {
+          "path": "src/execution/vm-context.ts",
+          "symbols": [
+            "createVmContext",
+            "VmContextOptions",
+            "VmContext",
+            "ERR_SCRIPT_EXECUTION_TIMEOUT",
+            "enableFetch",
+            "dispose",
+            "SECURITY"
+          ],
+          "role": "sandbox construction and runScript"
+        }
+      ],
+      "flow": [
+        "createVmContext(envOrOptions): an existing DixieEnvironment is reused, else createDixieEnvironment({url default http://localhost/, userAgent}).",
+        "timeout: NaN, Infinity, <=0 or non-number fall back to 5000.",
+        "enableFetch !== false -> new LiveFetch({pageUrl, userAgent}).",
+        "In-page fetch: mockFetch.hasMatch(url) ? mockFetch.fetch : liveFetch.fetch; harRecorder wraps the final fetch.",
+        "vm.createContext(sandbox); scripts run with vm.runInContext(code, context, {timeout}); timeouts rethrown with code ERR_SCRIPT_EXECUTION_TIMEOUT.",
+        "dispose(): env.timers.dispose() clears page timers."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Never present this as isolation: the file header says page code can escape to the host process. Render only trusted pages.",
+        "Keep the timeout guard; tests in src/5edd-vm-hardening.vitest.ts pin it."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-vm-hardening.vitest.ts src/execution/vm-console.vitest.ts src/execution/vm-storage-globals.vitest.ts",
+        "files": [
+          "src/5edd-vm-hardening.vitest.ts",
+          "src/execution/vm-console.vitest.ts",
+          "src/execution/vm-storage-globals.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "VM tests pass; a script timeout still surfaces ERR_SCRIPT_EXECUTION_TIMEOUT."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs render 'data:text/html,<div id=r></div><script>document.getElementById(\"r\").textContent=\"ok\"</script>' shows text ok."
+      ],
+      "common_fixes": [
+        "Page console noise in CLI output: the VM console is a capture, not process console (commit 323ad62)."
+      ],
+      "hazards": [
+        "Before d60e3ec the LiveFetch override was applied after the HAR wrapper, silently disabling HAR recording and mock routes; keep the order."
+      ],
+      "neighbours": [
+        {
+          "id": "fetch-and-live-network",
+          "contract": "mockFetch and liveFetch instances are created here."
+        },
+        {
+          "id": "environment-and-timers",
+          "contract": "the sandbox globals and TimerController come from DixieEnvironment."
+        },
+        {
+          "id": "module-and-script-loading",
+          "contract": "loadScripts calls the context to execute code."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "module-and-script-loading",
+      "title": "Page script loading: inline, external, ESM bundling",
+      "summary": "loadScripts finds executable <script> tags, fetches external sources with the token, bundles ESM (Vite dev or production chunks) to an IIFE with esbuild in the dixie-http namespace, or uses vm.SourceTextModule when available, all under a hard deadline.",
+      "files": [
+        {
+          "path": "src/execution/script-loader.ts",
+          "symbols": [
+            "loadScripts",
+            "bundleToIife",
+            "detectDevServer",
+            "ViteDevServerAdapter",
+            "EXECUTABLE_TYPES",
+            "suppressErrors",
+            "deadline",
+            "dixie-http"
+          ],
+          "role": "script discovery, fetch, bundling, execution"
+        },
+        {
+          "path": "src/execution/module-loader.ts",
+          "symbols": [
+            "isModuleLoaderAvailable",
+            "executeModule",
+            "SourceTextModule"
+          ],
+          "role": "native ESM path via vm.SourceTextModule (needs --experimental-vm-modules on Node < 22)"
+        }
+      ],
+      "flow": [
+        "loadScripts(ctx, {baseUrl, token, deadline, suppressErrors}) collects scripts whose type is in EXECUTABLE_TYPES.",
+        "detectDevServer(html) picks ViteDevServerAdapter for Vite dev pages; HMR wrappers are stripped.",
+        "Module scripts: bundleToIife(code, url, token, deadline, suppressErrors, adapter) with esbuild define process.env.NODE_ENV=\"production\"; fetches abort past the deadline.",
+        "If modules exist and isModuleLoaderAvailable(), executeModule is used for that path.",
+        "Errors are returned as {code, message}[]; suppressErrors patterns neutralise matching throw new Error messages in the bundle."
+      ],
+      "tables": [],
+      "guardrails": [
+        "All bundled modules must stay in one esbuild namespace (dixie-http) using entryPoints, not stdin, or modules duplicate (CONTRIBUTING-PRIVATE.md Rule 3)."
+      ],
+      "tests": {
+        "command": "npx vitest run src/execution/script-loader.vitest.ts",
+        "files": [
+          "src/execution/script-loader.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "script-loader tests pass offline (they use mock URLs like https://mock-cdn.example)."
+      ],
+      "production_verification": [
+        "Render a local SPA build served on localhost with node bin/dixie.cjs render http://localhost:<port>/ and check mount content appears; no fixture server is shipped in this repo (UNVERIFIED best path)."
+      ],
+      "common_fixes": [
+        "Relative chunk imports fail on HTTPS SPAs: resolve against the chunk URL inside the dixie-http onResolve (commit 6159524)."
+      ],
+      "hazards": [
+        "tests/script-loader.vitest.ts and tests/script-loader-external.test.ts are outside vitest.config.ts include and never run in npm test."
+      ],
+      "neighbours": [
+        {
+          "id": "script-execution-and-vm",
+          "contract": "executes the produced code in the VM context."
+        },
+        {
+          "id": "render-pipeline",
+          "contract": "renderUrl passes the deadline and suppressErrors from config."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "fetch-and-live-network",
+      "title": "MockFetch, LiveFetch and their precedence",
+      "summary": "MockFetch serves registered routes and passthroughs (longest-match), records requests and returns 404 by default; LiveFetch does real network with UA/Origin/Referer injected. In-page fetch prefers MockFetch when hasMatch(url), else LiveFetch.",
+      "files": [
+        {
+          "path": "src/fetch/MockFetch.ts",
+          "symbols": [
+            "MockFetch",
+            "register",
+            "setPassthrough",
+            "hasMatch",
+            "setDefaultResponse",
+            "waitForIdle",
+            "maxRecordedRequests"
+          ],
+          "role": "mock routing and request recording"
+        },
+        {
+          "path": "src/fetch/LiveFetch.ts",
+          "symbols": [
+            "LiveFetch",
+            "LiveFetchOptions",
+            "fetchText",
+            "_textCache",
+            "Referer"
+          ],
+          "role": "real network fetch"
+        },
+        {
+          "path": "src/fetch/Response.ts",
+          "symbols": [
+            "DixieResponse"
+          ],
+          "role": "Response implementation"
+        },
+        {
+          "path": "src/fetch/Request.ts",
+          "symbols": [
+            "DixieRequest"
+          ],
+          "role": "Request implementation"
+        },
+        {
+          "path": "src/fetch/Headers.ts",
+          "symbols": [
+            "DixieHeaders"
+          ],
+          "role": "Headers implementation"
+        },
+        {
+          "path": "src/fetch/ContractValidator.ts",
+          "symbols": [
+            "ContractValidator",
+            "EndpointContract"
+          ],
+          "role": "validates mock responses against endpoint contracts"
+        },
+        {
+          "path": "src/fetch/index.ts",
+          "symbols": [
+            "MockFetch",
+            "LiveFetch"
+          ],
+          "role": "barrel"
+        }
+      ],
+      "flow": [
+        "vm-context effectiveFetch: mockFetch.hasMatch(reqUrl) checks passthroughs then registry (exact, then longest prefix).",
+        "Match -> MockFetch.fetch (passthrough calls the given real fetch); no match -> LiveFetch.fetch with User-Agent, Origin and Referer set if absent.",
+        "MockFetch.fetch(null/undefined) returns 400 instead of throwing."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Mock routes and passthroughs win over LiveFetch: they are explicit caller instructions.",
+        "Tests must not hit live hosts: use MockFetch or enableFetch: false."
+      ],
+      "tests": {
+        "command": "npx vitest run src/fetch/mockfetch-undefined-guard.vitest.ts src/5edd-cli-commands.vitest.ts",
+        "files": [
+          "src/fetch/mockfetch-undefined-guard.vitest.ts",
+          "src/5edd-cli-commands.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "Precedence unchanged or deliberately changed with a test."
+      ],
+      "production_verification": [
+        "In a vitest: createVmContext({url: \"http://t.local/\"}), ctx.mockFetch.register(\"http://t.local/api\", {status: 200, body: \"{}\"}), run a script that fetches /api and assert the recorded request."
+      ],
+      "common_fixes": [
+        "In-page API returns 404: no passthrough for that origin; renderUrl only passes through the page origin and \"/\"."
+      ],
+      "hazards": [
+        "tests/live-fetch.test.ts may use real network and is outside the vitest include (UNVERIFIED; not run)."
+      ],
+      "neighbours": [
+        {
+          "id": "script-execution-and-vm",
+          "contract": "wires both fetches into the sandbox."
+        },
+        {
+          "id": "har-and-network-capture",
+          "contract": "HarRecorder wraps the final fetch."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "har-and-network-capture",
+      "title": "HAR recording, export and network stubs",
+      "summary": "HarRecorder records in-page fetches (and the initial HTML fetch in renderUrl) as entries with mimeType; exportHar produces HAR 1.2; the har command renders a URL with a recorder. EventSource and WebSocket are stubs.",
+      "files": [
+        {
+          "path": "src/har/recorder.ts",
+          "symbols": [
+            "HarRecorder",
+            "HarEntry",
+            "record"
+          ],
+          "role": "records entries"
+        },
+        {
+          "path": "src/har/exporter.ts",
+          "symbols": [
+            "exportHar",
+            "HarLog"
+          ],
+          "role": "HAR 1.2 log"
+        },
+        {
+          "path": "src/cli/commands/har.ts",
+          "symbols": [
+            "HarRecorder",
+            "exportHar",
+            "HAR_ERROR"
+          ],
+          "role": "har command"
+        },
+        {
+          "path": "src/cli/commands/mock-record.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "render and record (unregistered in COMMAND_LOADERS)"
+        },
+        {
+          "path": "src/cli/commands/mock-replay.ts",
+          "symbols": [
+            "harFile",
+            "execute"
+          ],
+          "role": "replay HAR as mock routes (unregistered)"
+        },
+        {
+          "path": "src/network/sse.ts",
+          "symbols": [
+            "EventSourceStub"
+          ],
+          "role": "EventSource stub"
+        },
+        {
+          "path": "src/network/websocket.ts",
+          "symbols": [
+            "WebSocketStub"
+          ],
+          "role": "WebSocket stub"
+        }
+      ],
+      "flow": [
+        "har command: new HarRecorder(); renderUrl(url, {token, timeout, noJs, harRecorder}).",
+        "renderUrl wraps globalThis.fetch for the initial HTML fetch; createVmContext wraps in-page fetch.",
+        "exportHar(recorder) -> {command: har, status: ok, log...}."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Recorded headers may contain tokens; use redactHeaders before sharing HAR output."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-cli-commands.vitest.ts src/5edd-render-hardening.vitest.ts",
+        "files": [
+          "src/5edd-cli-commands.vitest.ts",
+          "src/5edd-render-hardening.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "HAR tests pass; entries carry mimeType."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs har 'data:text/html,<p>x</p>' returns {command: har, status: ok, ...} (data: URLs make no requests, so entries are empty)."
+      ],
+      "common_fixes": [
+        "HAR is empty for in-page calls: check the recorder wraps the final fetch in vm-context."
+      ],
+      "hazards": [
+        "mock-record / mock-replay are unreachable from the CLI (see cli-commands)."
+      ],
+      "neighbours": [
+        {
+          "id": "fetch-and-live-network",
+          "contract": "records whatever the effective fetch returns."
+        },
+        {
+          "id": "auth-config-and-redaction",
+          "contract": "redact strips sensitive headers."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "collectors-and-library-bundle",
+      "title": "Collectors and the dist/dixie-lib.mjs library bundle (Scout contract)",
+      "summary": "Collectors turn a document into JSON (page, links, forms, text, a11y, ...). collectStaticPage and collectRepeatedGroups are the static collectors Scout calls in-process through dist/dixie-lib.mjs, built from src/index.ts by npm run build:lib. dist/ is committed.",
+      "files": [
+        {
+          "path": "package.json",
+          "symbols": [
+            "\"build:lib\"",
+            "dist/dixie-lib.mjs",
+            "--external:esbuild",
+            "\"build:cli\"",
+            "dist/dixie.mjs"
+          ],
+          "role": "bundle build scripts"
+        },
+        {
+          "path": "src/index.ts",
+          "symbols": [
+            "parseHTML",
+            "collectStaticPage",
+            "collectRepeatedGroups",
+            "collectPage",
+            "VERSION"
+          ],
+          "role": "library entry; every export is in dixie-lib.mjs"
+        },
+        {
+          "path": "src/collectors/static-page.ts",
+          "symbols": [
+            "collectStaticPage",
+            "collectRepeatedGroups",
+            "contextFilter",
+            "excludeContext",
+            "SCRIPT_CAP",
+            "cap = 200",
+            "StaticPageResult"
+          ],
+          "role": "static collectors used by Scout"
+        },
+        {
+          "path": "src/collectors/page.ts",
+          "symbols": [
+            "collectPage",
+            "PageContent"
+          ],
+          "role": "render command output"
+        },
+        {
+          "path": "src/collectors/links.ts",
+          "symbols": [
+            "collectLinks"
+          ],
+          "role": "links command output (used by Scout via CLI)"
+        },
+        {
+          "path": "src/collectors/forms.ts",
+          "symbols": [
+            "collectForms"
+          ],
+          "role": "forms"
+        },
+        {
+          "path": "src/collectors/text.ts",
+          "symbols": [
+            "collectText"
+          ],
+          "role": "visible text"
+        },
+        {
+          "path": "src/collectors/structure.ts",
+          "symbols": [
+            "collectStructure"
+          ],
+          "role": "structure tree"
+        },
+        {
+          "path": "src/collectors/a11y.ts",
+          "symbols": [
+            "collectA11y"
+          ],
+          "role": "accessibility audit"
+        },
+        {
+          "path": "src/collectors/css-audit.ts",
+          "symbols": [
+            "collectCssAudit"
+          ],
+          "role": "css audit"
+        },
+        {
+          "path": "src/collectors/console.ts",
+          "symbols": [
+            "collectConsole"
+          ],
+          "role": "console capture"
+        },
+        {
+          "path": "src/collectors/api.ts",
+          "symbols": [
+            "collectApi"
+          ],
+          "role": "recorded API calls"
+        },
+        {
+          "path": "src/collectors/expected-calls.ts",
+          "symbols": [
+            "collectExpectedCalls"
+          ],
+          "role": "expected API calls"
+        },
+        {
+          "path": "src/collectors/errors.ts",
+          "symbols": [
+            "collectErrors"
+          ],
+          "role": "errors"
+        },
+        {
+          "path": "src/cli/commands/links.ts",
+          "symbols": [
+            "collectLinks",
+            "noJs: true"
+          ],
+          "role": "links command"
+        },
+        {
+          "path": "src/cli/commands/forms.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "collector command"
+        },
+        {
+          "path": "src/cli/commands/text.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "collector command"
+        },
+        {
+          "path": "src/cli/commands/structure.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "collector command"
+        },
+        {
+          "path": "src/cli/commands/a11y.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "collector command"
+        },
+        {
+          "path": "src/cli/commands/css-audit.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "collector command"
+        },
+        {
+          "path": "src/cli/commands/api.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "collector command"
+        },
+        {
+          "path": "src/cli/commands/expected-calls.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "collector command"
+        }
+      ],
+      "flow": [
+        "Build: npm run build:lib = esbuild src/index.ts --bundle --platform=node --format=esm --external:esbuild --external:js-yaml --external:tsx --outfile=dist/dixie-lib.mjs with a createRequire banner. npm run build runs build:cli then build:lib.",
+        "Scout (scout/crawler/dixie-renderer-broker.js) imports <DIXIE_DIR>/dist/dixie-lib.mjs once at module init (DIXIE_DIR env, default ~/dixie-standalone); missing bundle = warning, then a throw at first requireDixieLib().",
+        "Scout dixie-dom-extraction.js calls parseHTML(html), collectStaticPage(doc, {contextFilter}) -> {links, buttons, headings, scripts, textLength}, and collectRepeatedGroups(doc, {selectors, excludeContext, cap: 200, filter}) -> arrays of sibling groups.",
+        "Scout also spawns the CLI: node <DIXIE_DIR>/dist/dixie.mjs (or tsx bin/dixie.ts) with render or links, --format json, optional --no-js and --timeout."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Contract with Scout: the names parseHTML, collectStaticPage and collectRepeatedGroups, their option names (contextFilter; selectors, excludeContext, cap, filter) and result shapes must not change without a matching Scout change.",
+        "Also contract: CLI commands render and links, flags --format json, --no-js, --timeout, and the JSON output shape of collectPage and collectLinks.",
+        "parseHTML must keep returning a Document when called without one.",
+        "After changing anything the bundle includes, run npm run build and commit dist/: hosts use the committed bundle."
+      ],
+      "tests": {
+        "command": "npx vitest run src/collectors/static-page.vitest.ts src/cli/commands/links-command.vitest.ts tests/playbook.test.ts",
+        "files": [
+          "src/collectors/static-page.vitest.ts",
+          "src/cli/commands/links-command.vitest.ts",
+          "tests/playbook.test.ts"
+        ]
+      },
+      "definition_of_done": [
+        "npm run build regenerated dist/dixie.mjs and dist/dixie-lib.mjs and both are in the diff.",
+        "The import check below prints function for all three Scout names."
+      ],
+      "production_verification": [
+        "node --input-type=module -e \"const m=await import('./dist/dixie-lib.mjs'); const d=m.parseHTML('<ul><li>a</li><li>b</li></ul>'); console.log(typeof m.collectStaticPage, Object.keys(m.collectStaticPage(d,{})), m.collectRepeatedGroups(d,{selectors:['li']}).map(g=>g.length))\" prints function [links,buttons,headings,scripts,textLength] [2].",
+        "node bin/dixie.cjs links 'data:text/html,<a href=\"https://a.test/x\">X</a>' prints {command: links, status: ok, links: [{tag: a, text: X, href: ...}], buttons: []}."
+      ],
+      "common_fixes": [
+        "Scout logs \"Dixie lib bundle not found\": run npm run build:lib in DIXIE_DIR on that host, or pull a commit that includes dist/."
+      ],
+      "hazards": [
+        "dist/ is listed in .gitignore but dist/dixie.mjs and dist/dixie-lib.mjs are tracked (force-added; last changed in d60e3ec, 2026-07-09). A source change without a rebuild ships a stale bundle; bin/dixie.cjs silently prefers the stale dist/dixie.mjs.",
+        "How Scout hosts receive a new bundle (git pull of ~/dixie-standalone, a rebuild, or a deploy step) is not stated in this repo: UNVERIFIED.",
+        "Scout derives the bundle path from DIXIE_DIR; there is no DIXIE_LIB or DIXIE_BIN env var in Scout (they are constants)."
+      ],
+      "neighbours": [
+        {
+          "id": "html-parser-and-dom-nodes",
+          "contract": "parseHTML produces the Document the collectors read."
+        },
+        {
+          "id": "selectors-and-queries",
+          "contract": "contextFilter and excludeContext are parsed with parseSelector."
+        },
+        {
+          "id": "render-pipeline",
+          "contract": "collectPage is the render output."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "assertions-and-test-runner",
+      "title": "Assertions, snapshots, test runner, diff, bench and Vitest environment",
+      "summary": "DixieAssertions, DixieSnapshot, DiffSnapshot and PerformanceBudget for agent tests; the run command executes a .ts/.js test file (esbuild for .ts); diff compares snapshots; bench measures DOM ops; vitest-env provides a Dixie test environment.",
+      "files": [
+        {
+          "path": "src/assertions/DixieAssertions.ts",
+          "symbols": [
+            "DixieAssertions",
+            "AssertionResult"
+          ],
+          "role": "assertions"
+        },
+        {
+          "path": "src/assertions/DixieSnapshot.ts",
+          "symbols": [
+            "DOMState",
+            "PageSummary"
+          ],
+          "role": "snapshot capture"
+        },
+        {
+          "path": "src/assertions/DiffSnapshot.ts",
+          "symbols": [
+            "DiffSnapshot",
+            "DiffResult"
+          ],
+          "role": "snapshot diff"
+        },
+        {
+          "path": "src/assertions/PerformanceBudget.ts",
+          "symbols": [
+            "PerformanceBudget",
+            "BudgetConfig"
+          ],
+          "role": "performance budgets"
+        },
+        {
+          "path": "src/assertions/index.ts",
+          "symbols": [
+            "DixieAssertions"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/cli/commands/run.ts",
+          "symbols": [
+            "runTestFile",
+            "esbuild"
+          ],
+          "role": "run command"
+        },
+        {
+          "path": "src/cli/commands/diff.ts",
+          "symbols": [
+            "diffSnapshots"
+          ],
+          "role": "diff command"
+        },
+        {
+          "path": "src/cli/commands/bench.ts",
+          "symbols": [
+            "runBenchmark"
+          ],
+          "role": "bench command (--samples, default 100)"
+        },
+        {
+          "path": "src/cli/commands/snapshot.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "snapshot command (unregistered in COMMAND_LOADERS)"
+        },
+        {
+          "path": "src/vitest-env/dixie-environment.ts",
+          "symbols": [
+            "setupDixieGlobals"
+          ],
+          "role": "Vitest environment"
+        },
+        {
+          "path": "src/vitest-env/index.ts",
+          "symbols": [
+            "export"
+          ],
+          "role": "barrel"
+        }
+      ],
+      "flow": [
+        "run: .ts files are bundled with esbuild to a temp .mjs and imported; .js/.mjs imported directly.",
+        "diff: two positional file paths go to args.rest; diffSnapshots compares them."
+      ],
+      "tables": [],
+      "guardrails": [
+        "The run command imports and executes arbitrary local code: only run trusted test files."
+      ],
+      "tests": {
+        "command": "npx vitest run src/triage-2026-03-10.vitest.ts",
+        "files": [
+          "src/triage-2026-03-10.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "Assertion or runner change has a test; npm test passes."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs diff a.json b.json on two local snapshot files returns a diff object (UNVERIFIED output shape)."
+      ],
+      "common_fixes": [
+        "diff swallows its second path as a selector: check the diff branch in parseArgs."
+      ],
+      "hazards": [
+        "snapshot is unreachable from the CLI (see cli-commands)."
+      ],
+      "neighbours": [
+        {
+          "id": "cli-commands",
+          "contract": "run, diff and bench are dispatched there."
+        },
+        {
+          "id": "environment-and-timers",
+          "contract": "vitest-env uses the Dixie environment."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "auth-config-and-redaction",
+      "title": "Per-domain config, token acquisition and redaction",
+      "summary": "resolveConfig loads .dixie/<domain>.{ts,js,mjs} from the project root (or --config); TokenAcquisition logs in with native fetch and degrades to mock tokens; redactHeaders/redactSnapshot replace authorization, cookie and set-cookie values with [REDACTED].",
+      "files": [
+        {
+          "path": "src/cli/config-loader.ts",
+          "symbols": [
+            "resolveConfig",
+            "domainFromUrl",
+            "CONFIG_EXTENSIONS",
+            ".dixie"
+          ],
+          "role": "config discovery"
+        },
+        {
+          "path": "src/auth/TokenAcquisition.ts",
+          "symbols": [
+            "TokenAcquisition",
+            "TokenConfig",
+            "TokenResult",
+            "domainAllowlist"
+          ],
+          "role": "login and token"
+        },
+        {
+          "path": "src/auth/index.ts",
+          "symbols": [
+            "TokenAcquisition"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/redact.ts",
+          "symbols": [
+            "SENSITIVE_HEADERS",
+            "redactHeaders",
+            "redactSnapshot",
+            "[REDACTED]"
+          ],
+          "role": "redaction"
+        },
+        {
+          "path": "src/cli/commands/redact.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "redact command"
+        }
+      ],
+      "flow": [
+        "renderUrl -> resolveConfig(url, cwd, configPath?) -> .dixie/<domain><ext> for ext in .ts, .js, .mjs.",
+        "config.auth -> new TokenAcquisition(config.auth).acquire() -> {userToken, adminToken, source: live|mock, error?}; only source live sets the token.",
+        "redactSnapshot also redacts sensitive query parameters in URLs (params.set(key, [REDACTED]))."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Never log or print a token; tokens reach output only through redaction.",
+        "TokenAcquisition must use native fetch: it runs before mocks exist."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-redact.vitest.ts src/5edd-render-hardening.vitest.ts",
+        "files": [
+          "src/5edd-redact.vitest.ts",
+          "src/5edd-render-hardening.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "Redaction tests pass; render output contains no raw token."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs redact on a local snapshot JSON shows [REDACTED] for authorization/cookie (UNVERIFIED argument form; read src/cli/commands/redact.ts)."
+      ],
+      "common_fixes": [
+        "Config not picked up: the file name must be the URL domain from domainFromUrl, under .dixie/ in the current working directory."
+      ],
+      "hazards": [
+        "No environment variables are read anywhere in src/ (checked 2026-12-01); secrets come from .dixie config files, so keep those out of git."
+      ],
+      "neighbours": [
+        {
+          "id": "render-pipeline",
+          "contract": "consumes config and token."
+        },
+        {
+          "id": "har-and-network-capture",
+          "contract": "HAR output should be redacted before sharing."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "environment-and-timers",
+      "title": "Browser environment, globals, storage and timers",
+      "summary": "createDixieEnvironment builds Window, Document, Location, History, Navigator (DEFAULT_USER_AGENT), Screen, Storage and one TimerController; installGlobals puts them on globalThis; EnvironmentPool reuses environments; ConsoleCapture filters noise.",
+      "files": [
+        {
+          "path": "src/environment/DixieEnvironment.ts",
+          "symbols": [
+            "createDixieEnvironment",
+            "DixieEnvironmentOptions",
+            "timers.dispose"
+          ],
+          "role": "environment factory"
+        },
+        {
+          "path": "src/environment/EnvironmentPool.ts",
+          "symbols": [
+            "EnvironmentPool",
+            "PoolOptions"
+          ],
+          "role": "pooling"
+        },
+        {
+          "path": "src/environment/installGlobals.ts",
+          "symbols": [
+            "installGlobals",
+            "GlobalInstallation"
+          ],
+          "role": "global install/uninstall"
+        },
+        {
+          "path": "src/environment/index.ts",
+          "symbols": [
+            "createDixieEnvironment"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/browser/Window.ts",
+          "symbols": [
+            "Window"
+          ],
+          "role": "window"
+        },
+        {
+          "path": "src/browser/Location.ts",
+          "symbols": [
+            "Location"
+          ],
+          "role": "location"
+        },
+        {
+          "path": "src/browser/History.ts",
+          "symbols": [
+            "History"
+          ],
+          "role": "history"
+        },
+        {
+          "path": "src/browser/Navigator.ts",
+          "symbols": [
+            "DEFAULT_USER_AGENT",
+            "Navigator"
+          ],
+          "role": "navigator and default UA"
+        },
+        {
+          "path": "src/browser/Screen.ts",
+          "symbols": [
+            "Screen"
+          ],
+          "role": "screen"
+        },
+        {
+          "path": "src/browser/Storage.ts",
+          "symbols": [
+            "createStorage"
+          ],
+          "role": "localStorage/sessionStorage"
+        },
+        {
+          "path": "src/browser/Timers.ts",
+          "symbols": [
+            "TimerController",
+            "useFakeTimers",
+            "tick",
+            "runAll",
+            "dispose",
+            "_disposed"
+          ],
+          "role": "real and fake timers"
+        },
+        {
+          "path": "src/browser/index.ts",
+          "symbols": [
+            "Window"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/console/ConsoleCapture.ts",
+          "symbols": [
+            "ConsoleCapture",
+            "DEFAULT_NOISE_PATTERNS"
+          ],
+          "role": "console capture"
+        },
+        {
+          "path": "src/console/index.ts",
+          "symbols": [
+            "ConsoleCapture"
+          ],
+          "role": "barrel"
+        }
+      ],
+      "flow": [
+        "createDixieEnvironment({url, userAgent}) creates one TimerController shared by Window timers.",
+        "TimerController.dispose() sets _disposed, clears live real-mode handles; later schedules are no-ops."
+      ],
+      "tables": [],
+      "guardrails": [
+        "All page timers must go through the shared TimerController so dispose() can clear them (d60e3ec)."
+      ],
+      "tests": {
+        "command": "npx vitest run src/browser/timers-dispose.vitest.ts src/execution/vm-storage-globals.vitest.ts",
+        "files": [
+          "src/browser/timers-dispose.vitest.ts",
+          "src/execution/vm-storage-globals.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "timers-dispose tests pass; CLI exits promptly after a page with setInterval."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs render 'data:text/html,<script>setInterval(()=>{},10)</script>' returns and exits without hanging."
+      ],
+      "common_fixes": [
+        "clearTimeout(handle) not clearing: handles are objects (TimerHandle); keying by object was fixed in d60e3ec."
+      ],
+      "hazards": [
+        "tests/environment.test.ts, tests/browser-window.test.ts and tests/user-agent.test.ts are outside the vitest include and never run."
+      ],
+      "neighbours": [
+        {
+          "id": "script-execution-and-vm",
+          "contract": "the VM sandbox exposes these globals."
+        },
+        {
+          "id": "events-and-interaction",
+          "contract": "events dispatch through Window and Document."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "events-and-interaction",
+      "title": "Events and user interaction (click, type, select)",
+      "summary": "EventTarget and the Event family (UI, Mouse, Keyboard, Focus, Input, Pointer, Custom) implement dispatch; click/type/select simulate user actions and back the click, type and select commands.",
+      "files": [
+        {
+          "path": "src/events/EventTarget.ts",
+          "symbols": [
+            "EventTarget"
+          ],
+          "role": "listener registry and dispatch"
+        },
+        {
+          "path": "src/events/Event.ts",
+          "symbols": [
+            "Event"
+          ],
+          "role": "base event"
+        },
+        {
+          "path": "src/events/CustomEvent.ts",
+          "symbols": [
+            "CustomEvent"
+          ],
+          "role": "event type"
+        },
+        {
+          "path": "src/events/UIEvent.ts",
+          "symbols": [
+            "UIEvent"
+          ],
+          "role": "event type"
+        },
+        {
+          "path": "src/events/MouseEvent.ts",
+          "symbols": [
+            "MouseEvent"
+          ],
+          "role": "event type"
+        },
+        {
+          "path": "src/events/KeyboardEvent.ts",
+          "symbols": [
+            "KeyboardEvent"
+          ],
+          "role": "event type"
+        },
+        {
+          "path": "src/events/FocusEvent.ts",
+          "symbols": [
+            "FocusEvent"
+          ],
+          "role": "event type"
+        },
+        {
+          "path": "src/events/InputEvent.ts",
+          "symbols": [
+            "InputEvent"
+          ],
+          "role": "event type"
+        },
+        {
+          "path": "src/events/PointerEvent.ts",
+          "symbols": [
+            "PointerEvent"
+          ],
+          "role": "event type"
+        },
+        {
+          "path": "src/events/index.ts",
+          "symbols": [
+            "EventTarget"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/interaction/click.ts",
+          "symbols": [
+            "click"
+          ],
+          "role": "click simulation"
+        },
+        {
+          "path": "src/interaction/type.ts",
+          "symbols": [
+            "type",
+            "TypeOptions"
+          ],
+          "role": "typing simulation"
+        },
+        {
+          "path": "src/interaction/select.ts",
+          "symbols": [
+            "select"
+          ],
+          "role": "select simulation"
+        },
+        {
+          "path": "src/interaction/action.ts",
+          "symbols": [
+            "action",
+            "ActionResult"
+          ],
+          "role": "shared action wrapper"
+        },
+        {
+          "path": "src/interaction/index.ts",
+          "symbols": [
+            "click"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/cli/commands/click.ts",
+          "symbols": [
+            "renderUrl",
+            "click"
+          ],
+          "role": "click command"
+        },
+        {
+          "path": "src/cli/commands/type.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "type command"
+        },
+        {
+          "path": "src/cli/commands/select.ts",
+          "symbols": [
+            "execute"
+          ],
+          "role": "select command"
+        }
+      ],
+      "flow": [
+        "click command: renderUrl(url, {token, timeout, noJs}) then click(result.document, args.selector); returns {command: click, status: ok, selector}; a throw returns CLICK_ERROR exit 1."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Interaction helpers must fire the same event sequence a browser would for frameworks (React) to see it; check the existing order before changing."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-dom.vitest.ts src/triage-2026-03-10.vitest.ts",
+        "files": [
+          "src/5edd-dom.vitest.ts",
+          "src/triage-2026-03-10.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "Interaction change covered by a fixture test with a listener."
+      ],
+      "production_verification": [
+        "node bin/dixie.cjs click 'data:text/html,<button id=b onclick=\"this.textContent=1\">0</button>' '#b' returns {command: click, status: ok, selector: #b}; it does not print the DOM after the click."
+      ],
+      "common_fixes": [
+        "React onChange not firing on type: the input value setter and input event order matter."
+      ],
+      "hazards": [
+        "Exact event sequences per helper are UNVERIFIED here; read the helper before relying on them."
+      ],
+      "neighbours": [
+        {
+          "id": "selectors-and-queries",
+          "contract": "commands find targets with selectors."
+        },
+        {
+          "id": "environment-and-timers",
+          "contract": "events bubble to Window."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    },
+    {
+      "id": "observers-and-css",
+      "title": "Observers (Mutation, Resize, Intersection) and inline CSS",
+      "summary": "MutationObserver records are batched per event-loop tick (triggerMutation, flushMutations, clearMutationRegistry); Resize and Intersection observers are inert stubs for frameworks; CSSStyleDeclaration backs element.style.",
+      "files": [
+        {
+          "path": "src/observers/MutationObserver.ts",
+          "symbols": [
+            "MutationObserver",
+            "triggerMutation",
+            "flushMutations",
+            "clearMutationRegistry"
+          ],
+          "role": "mutation observation"
+        },
+        {
+          "path": "src/observers/MutationRecord.ts",
+          "symbols": [
+            "MutationRecord"
+          ],
+          "role": "record"
+        },
+        {
+          "path": "src/observers/ResizeObserver.ts",
+          "symbols": [
+            "ResizeObserver"
+          ],
+          "role": "resize observer"
+        },
+        {
+          "path": "src/observers/IntersectionObserver.ts",
+          "symbols": [
+            "IntersectionObserver"
+          ],
+          "role": "intersection observer"
+        },
+        {
+          "path": "src/observers/index.ts",
+          "symbols": [
+            "MutationObserver"
+          ],
+          "role": "barrel"
+        },
+        {
+          "path": "src/css/CSSStyleDeclaration.ts",
+          "symbols": [
+            "CSSStyleDeclaration",
+            "camelToKebab",
+            "kebabToCamel"
+          ],
+          "role": "inline style"
+        },
+        {
+          "path": "src/css/index.ts",
+          "symbols": [
+            "CSSStyleDeclaration"
+          ],
+          "role": "barrel"
+        }
+      ],
+      "flow": [
+        "DOM mutation -> triggerMutation queues a record -> delivered in a batch per tick (commit 0b21768) -> flushMutations forces delivery."
+      ],
+      "tables": [],
+      "guardrails": [
+        "Do not deliver mutation records synchronously; frameworks expect microtask batching."
+      ],
+      "tests": {
+        "command": "npx vitest run src/5edd-dom.vitest.ts",
+        "files": [
+          "src/5edd-dom.vitest.ts"
+        ]
+      },
+      "definition_of_done": [
+        "Observer change covered by a test (removeChild firing is pinned in 5edd-dom)."
+      ],
+      "production_verification": [
+        "In a vitest: observe a node, removeChild, await a tick, assert one childList record."
+      ],
+      "common_fixes": [
+        "Observer never fires in tests: call flushMutations or await a tick."
+      ],
+      "hazards": [
+        "Whether Resize/Intersection observers ever call back is UNVERIFIED; treat them as stubs."
+      ],
+      "neighbours": [
+        {
+          "id": "html-parser-and-dom-nodes",
+          "contract": "node mutations trigger records."
+        }
+      ],
+      "last_confirmed": {
+        "commit": "fcc0360",
+        "date": "2026-12-01"
+      }
+    }
+  ],
+  "uncovered_files": [],
+  "uncovered_note": "Every non-test file under src/ is in a section. Not covered: packages/dixie/bin/dixie.ts (stale copy of bin/dixie.ts, noted in cli-commands), tests/ (most files there are outside the vitest include), dist/ (generated, see collectors-and-library-bundle).",
+  "last_confirmed": {
+    "commit": "fcc0360",
+    "date": "2026-12-01"
+  }
+}

@@ -1,5 +1,7 @@
 # dixie-standalone Codex Instructions
 
+**Playbook first.** Before working, read `docs/PLAYBOOK.md` and the `docs/playbook.json` section for the capability you are changing; read it instead of searching the code. If the section is wrong, fix it in the same change, and update or re-confirm any section whose files you touch (`npx vitest run tests/playbook.test.ts` checks it).
+
 Global Codex and Hosaka rules from `/Users/geoffmccaleb/AGENTS.md` apply here.
 
 Read local project docs and config before making changes, especially `hosaka.config.yaml`, `CLAUDE.md`, and package scripts when present.
