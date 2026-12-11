@@ -381,6 +381,7 @@ unsafe extern "C" fn module_loader(ctx: *mut JSContext, module_name: *const c_ch
             }).unwrap_or((false, 0));
             let mut opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
             opts.headers = scoped_auth_headers(&name, &auth_from_state());
+            let t_fetch = Instant::now();
             let resp = match net::fetch(&name, &opts) {
                 Ok(r) => r,
                 Err(e) => {
@@ -388,6 +389,7 @@ unsafe extern "C" fn module_loader(ctx: *mut JSContext, module_name: *const c_ch
                     return std::ptr::null_mut();
                 }
             };
+            with_state(|st| st.loader_ms += t_fetch.elapsed().as_millis() as u64);
             if !(200..300).contains(&resp.status) {
                 throw_reference_error(ctx, &format!("could not load module '{name}': HTTP {}", resp.status));
                 return std::ptr::null_mut();
@@ -454,6 +456,7 @@ pub struct PageState {
     timers: Vec<(JSValue, Vec<JSValue>)>,
     store: HashMap<String, String>,
     auth: Vec<(String, String)>,
+    loader_ms: u64,
     nav: Option<String>,
     deadline: Instant,
     allow_private: bool,
@@ -1201,6 +1204,12 @@ static mut ELEMENT_CLASS_ID: u32 = 0;
 
 pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts: &RunOpts) -> Outcome {
     let mut out = Outcome::default();
+    // Phase breakdown for DIXIE_TIMING (dx1 speed item 3): setup (runtime
+    // + init script), eval loop (incl. loader network waits), actions,
+    // timer pump. loader_ms (module/injected fetch time inside eval) is
+    // accumulated in PageState.
+    let phase_timing = std::env::var_os("DIXIE_TIMING").is_some();
+    let t_phase0 = Instant::now();
     unsafe {
         let rt = JS_NewRuntime();
         if rt.is_null() { out.errors.push("JS_NewRuntime failed".into()); return out; }
@@ -1250,6 +1259,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 timers: vec![],
                 store: seed_store,
                 auth: opts.auth.clone(),
+                loader_ms: 0,
                 nav: None,
                 deadline,
                 allow_private: opts.allow_private,
@@ -1328,6 +1338,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         let init_r = eval_code(ctx, INIT_SCRIPT);
         if is_error(ctx, init_r) { let e = exception_string(ctx); with_state(|st| st.errors.push(format!("init: {e}"))); }
         JS_FreeValue(ctx, init_r);
+        let t_setup = t_phase0.elapsed().as_millis();
+        let t_eval_start = Instant::now();
 
         // ES module support: the loader pair is registered only when a module
         // script is present, before any evaluation (classic pages untouched).
@@ -1358,6 +1370,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
             flush_pending_sweep(ctx);
         }
 
+        let t_eval = t_eval_start.elapsed().as_millis();
+        let t_actions_start = Instant::now();
         // actions (click selectors)
         for action in &opts.actions {
             match action {
@@ -1381,6 +1395,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         }
 
         flush_pending_sweep(ctx);
+        let t_actions = t_actions_start.elapsed().as_millis();
+        let t_pump_start = Instant::now();
 
         // timer pump (timeouts + one round of intervals), bounded by deadline & rounds
         for _round in 0..100 {
@@ -1404,6 +1420,10 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
             }
         }
 
+        if phase_timing {
+            let loader_ms = with_state(|st| st.loader_ms);
+            eprintln!("[timing] js phases setup={}ms eval={}ms (loader={}ms) actions={}ms pump={}ms", t_setup, t_eval, loader_ms, t_actions, t_pump_start.elapsed().as_millis());
+        }
         let (console, errors, nav, inj_executed, inj_failed) = STATE.with(|s| {
             let b = s.borrow_mut();
             match b.as_ref() {

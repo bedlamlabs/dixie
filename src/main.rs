@@ -490,15 +490,25 @@ fn module_specifiers(code: &str) -> Vec<String> {
 /// Failures are silent — the loader surfaces a clean error at eval.
 fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, String)], net_log: &mut Vec<NetEntry>) -> Vec<(String, String)> {
     use std::collections::HashSet;
+    // Bounds for untrusted pages (dx1 finding 5): URL count, retained
+    // bytes, and total elapsed time are all capped; the loader's serial
+    // fetch remains the fallback for anything beyond the caps.
+    const PREFETCH_MAX_URLS: usize = 64;
+    const PREFETCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+    let t_start = Instant::now();
+    let deadline = std::time::Duration::from_millis(o.timeout_ms.max(1));
     let mut primed: Vec<(String, String)> = Vec::new();
+    let mut primed_bytes: usize = 0;
     let mut seen: HashSet<String> = HashSet::new();
     let mut level: Vec<(String, String)> = Vec::new(); // (referrer url, code)
     for (url, code) in entries { level.push((url.clone(), code.clone())); }
     let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
     for _depth in 0..3 {
+        if t_start.elapsed() > deadline || seen.len() >= PREFETCH_MAX_URLS { break; }
         let mut urls: Vec<String> = Vec::new();
         for (referrer, code) in &level {
             for spec in module_specifiers(code) {
+                if seen.len() >= PREFETCH_MAX_URLS { break; }
                 let full = net::resolve(referrer, &spec);
                 if seen.insert(full.clone()) { urls.push(full); }
             }
@@ -517,6 +527,8 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, Str
                 net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms, bytes: resp.body.len() });
                 if (200..300).contains(&resp.status) {
                     let code = resp.text_lossy();
+                    if primed_bytes + code.len() > PREFETCH_MAX_BYTES { continue; }
+                    primed_bytes += code.len();
                     primed.push((url.clone(), code.clone()));
                     if resp.final_url != url {
                         seen.insert(resp.final_url.clone());
@@ -543,20 +555,31 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, Str
 struct SpecState {
     pending: Vec<u8>,
     seen: std::collections::HashSet<String>,
-    handles: Vec<std::thread::JoinHandle<(String, Result<net::Response, String>, u64)>>,
+    /// url -> completed speculative result (threads write directly, so
+    /// the collector never waits on a global join barrier).
+    results: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (Result<net::Response, String>, u64)>>>,
+    /// url -> in-flight speculative fetch (collector joins per-URL only).
+    handles: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::thread::JoinHandle<()>>>>,
     base: String,
     sopts: net::Options,
     auth: Vec<(String, String)>,
+    stopped: bool,
 }
 
 const SPEC_MAX_SCRIPTS: usize = 16;
 
 impl SpecState {
     fn new(base: String, sopts: net::Options, auth: Vec<(String, String)>) -> Self {
-        Self { pending: Vec::new(), seen: std::collections::HashSet::new(), handles: Vec::new(), base, sopts, auth }
+        Self {
+            pending: Vec::new(), seen: std::collections::HashSet::new(),
+            results: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            handles: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            base, sopts, auth, stopped: false,
+        }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
+        if self.stopped { return; }
         if std::env::var_os("DIXIE_SPEC_DEBUG").is_some() {
             eprintln!("[spec] feed {}B starts={:?}", bytes.len(), String::from_utf8_lossy(&bytes[..bytes.len().min(60)]));
         }
@@ -585,8 +608,16 @@ impl SpecState {
             }
             let Some(gt) = gt else {
                 if self.pending.len() > 128 * 1024 {
-                    self.pending.drain(..start);
-                    continue;
+                    if start > 0 {
+                        self.pending.drain(..start);
+                        continue;
+                    }
+                    // Single oversized incomplete tag at buffer start:
+                    // stop scanning for this response (dx1 finding 2 —
+                    // draining zero bytes here looped forever).
+                    self.stopped = true;
+                    self.pending.clear();
+                    break;
                 }
                 break; // incomplete tag: wait for more bytes
             };
@@ -603,16 +634,25 @@ impl SpecState {
         let typ = typ.unwrap_or_default();
         if typ.contains("json") || typ.contains("template") { return; }
         if src.trim().to_lowercase().starts_with("data:") { return; }
+        // Cap check BEFORE inserting into seen (seen must stay bounded too).
+        if self.stopped { return; }
+        if self.handles.lock().map(|h| h.len()).unwrap_or(0) >= SPEC_MAX_SCRIPTS {
+            self.stopped = true;
+            return;
+        }
         let url = net::resolve(&self.base, &src);
-        if !self.seen.insert(url.clone()) || self.handles.len() >= SPEC_MAX_SCRIPTS { return; }
+        if !self.seen.insert(url.clone()) { return; }
         let mut sopts = self.sopts.clone();
         sopts.headers = auth_headers_for(&url, &self.auth);
+        let results = self.results.clone();
+        let key = url.clone();
         let handle = std::thread::spawn(move || {
             let t = Instant::now();
-            let r = net::fetch(&url, &sopts);
-            (url, r, t.elapsed().as_millis() as u64)
+            let r = net::fetch(&key, &sopts);
+            let ms = t.elapsed().as_millis() as u64;
+            if let Ok(mut m) = results.lock() { m.insert(key, (r, ms)); }
         });
-        self.handles.push(handle);
+        if let Ok(mut h) = self.handles.lock() { h.insert(url, handle); }
     }
 }
 
@@ -750,36 +790,60 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         }
         let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
         let external: Vec<usize> = jobs.iter().enumerate().filter_map(|(i, j)| matches!(j, ScriptJob::External { .. }).then_some(i)).collect();
-        // Join streaming-speculation fetches (started during HTML download).
-        let mut spec_results: std::collections::HashMap<String, (Result<net::Response, String>, u64)> = std::collections::HashMap::new();
-        if let Some(sc) = &spec_scanner {
-            let t_spec = Instant::now();
-            let mut handles = Vec::new();
-            if let Ok(mut g) = sc.lock() { handles = std::mem::take(&mut g.handles); }
-            for h in handles {
-                if let Ok((url, res, ms)) = h.join() { spec_results.insert(url, (res, ms)); }
+        // Take over speculative state. No global join barrier (dx1 finding
+        // 6): confirmed misses start fetching immediately in parallel_map;
+        // a worker joins only its own script's speculative handle, and
+        // only successful speculative results are reused (Err falls back
+        // to an ordinary fetch — a wrong-base guess must never poison).
+        let (spec_results, spec_handles) = match &spec_scanner {
+            Some(sc) => {
+                let (results, handles) = {
+                    let g = sc.lock().unwrap();
+                    (g.results.clone(), g.handles.clone())
+                };
+                (results, handles)
             }
-            if std::env::var_os("DIXIE_TIMING").is_some() {
-                eprintln!("[timing] speculative_join={}ms ({} results)", t_spec.elapsed().as_millis(), spec_results.len());
-            }
-        }
+            None => (
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            ),
+        };
+        let spec_hits = std::sync::atomic::AtomicUsize::new(0);
         let t_scripts = Instant::now();
         let mut fetched = parallel_map(&external, |&i| {
-            let ScriptJob::External { url, .. } = &jobs[i] else { unreachable!("external index") };
-            let (result, ms) = match spec_results.get(url) {
-                Some((r, ms)) => (r.clone(), *ms),
-                None => {
-                    let t = Instant::now();
-                    let mut o2 = sopts.clone();
-                    o2.headers = auth_headers_for(url, &resolved_auth);
-                    (net::fetch(url, &o2), t.elapsed().as_millis() as u64)
+            let ScriptJob::External { url, src, .. } = &jobs[i] else { unreachable!("external index") };
+            // Speculative fetches resolved against the *initial* URL;
+            // after a redirect the collector resolves vs the final URL —
+            // try both keys.
+            let alt = net::resolve(input, src);
+            let mut keys = vec![url.clone()];
+            if alt != *url { keys.push(alt); }
+            for key in &keys {
+                if let Ok(map) = spec_results.lock() {
+                    if let Some((Ok(resp), ms)) = map.get(key) {
+                        spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return (i, Ok(resp.clone()), *ms);
+                    }
                 }
-            };
-            (i, result, ms)
+                let handle = spec_handles.lock().ok().and_then(|mut m| m.remove(key));
+                if let Some(h) = handle {
+                    let _ = h.join();
+                    if let Ok(map) = spec_results.lock() {
+                        if let Some((Ok(resp), ms)) = map.get(key) {
+                            spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return (i, Ok(resp.clone()), *ms);
+                        }
+                    }
+                }
+            }
+            let t = Instant::now();
+            let mut o2 = sopts.clone();
+            o2.headers = auth_headers_for(url, &resolved_auth);
+            (i, net::fetch(url, &o2), t.elapsed().as_millis() as u64)
         });
         fetched.sort_by_key(|(i, _, _)| *i); // explicit: results back in document order
         let phase_timing = std::env::var_os("DIXIE_TIMING").is_some();
-        if phase_timing { eprintln!("[timing] script_fetch={}ms ({} external)", t_scripts.elapsed().as_millis(), external.len()); }
+        if phase_timing { eprintln!("[timing] script_fetch={}ms ({} external, {} speculative hits)", t_scripts.elapsed().as_millis(), external.len(), spec_hits.load(std::sync::atomic::Ordering::Relaxed)); }
         let mut fetched = fetched.into_iter();
         let mut scripts: Vec<(String, String)> = Vec::new();
         let mut inline_idx = 0usize;
@@ -1627,18 +1691,37 @@ mod tests {
         st.feed(b"<html><scr");
         st.feed(b"ipt src=\"/a.js\">hello</scr");
         st.feed(b"ipt src=\"/a.js\"><script type=\"application/ld+json\" src=\"/j.js\">");
-        assert_eq!(st.handles.len(), 1, "duplicate and ld+json scripts must not spawn");
+        assert_eq!(st.handles.lock().unwrap().len(), 1, "duplicate and ld+json scripts must not spawn");
         assert!(st.seen.contains("http://127.0.0.1:9/a.js"));
-        for h in st.handles { let _ = h.join(); }
+        join_all_specs(&st);
     }
 
     #[test]
     fn scanner_waits_for_incomplete_tag() {
         let mut st = spec_state();
         st.feed(b"<script src=\"/partial.js\"");
-        assert_eq!(st.handles.len(), 0);
+        assert_eq!(st.handles.lock().unwrap().len(), 0);
         st.feed(b" >");
-        assert_eq!(st.handles.len(), 1);
-        for h in st.handles { let _ = h.join(); }
+        assert_eq!(st.handles.lock().unwrap().len(), 1);
+        join_all_specs(&st);
+    }
+
+    fn join_all_specs(st: &SpecState) {
+        let hs: Vec<_> = st.handles.lock().unwrap().drain().map(|(_, h)| h).collect();
+        for h in hs { let _ = h.join(); }
+    }
+
+    #[test]
+    fn scanner_oversized_tag_stops_instead_of_looping() {
+        // dx1 finding 2 regression: a >128KB incomplete <script opening
+        // tag at buffer start must terminate scanning, not spin.
+        let mut st = spec_state();
+        let big = vec![b'x'; 200 * 1024];
+        let mut first = b"<script src=\"".to_vec();
+        first.extend_from_slice(&big);
+        st.feed(&first); // must return (previously: infinite loop)
+        assert!(st.stopped);
+        st.feed(b"<script src=\"/late.js\">");
+        assert_eq!(st.handles.lock().unwrap().len(), 0, "stopped scanner must not spawn");
     }
 }

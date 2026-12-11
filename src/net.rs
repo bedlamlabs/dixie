@@ -163,9 +163,9 @@ pub fn fetch(url: &str, opts: &Options) -> Result<Response, String> {
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
                 let next = resolve(&current, loc);
-                // Credentials never follow a cross-host redirect.
+                // Credentials never follow an origin change on redirect.
                 if let Ok(np) = parse_url(&next) {
-                    if np.host != parsed.host { strip_credentials(&mut hop_opts.headers); }
+                    if origin_changed(&parsed, &np) { strip_credentials(&mut hop_opts.headers); }
                 }
                 current = next;
                 continue;
@@ -199,7 +199,7 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
     // Reuse an idle connection for this origin when one is pooled. A stale
     // keep-alive connection may fail before any response headers arrive; that
     // is the one case we retry on a freshly opened connection.
-    if let Some(mut conn) = pool_take(u) {
+    if let Some(mut conn) = pool_take(u).filter(|c| conn_peer_allowed(c, opts.allow_private)) {
         conn.set_timeouts(timeout);
         match send_and_read(&mut conn, &request, opts.chunk_hook.clone()) {
             Ok((raw, clean)) => {
@@ -211,7 +211,7 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
         }
     }
 
-    let mut conn = connect(u, timeout)?;
+    let mut conn = connect(u, opts, timeout)?;
     let (raw, clean) = send_and_read(&mut conn, &request, opts.chunk_hook.clone()).map_err(|e| e.message)?;
     recycle(u, conn, &raw, clean);
     finalize(raw)
@@ -242,6 +242,40 @@ fn build_request(u: &Url, opts: &Options) -> Vec<u8> {
 /// bearer/cookie scoped to the origin host never leaks to a third party).
 fn strip_credentials(headers: &mut Vec<(String, String)>) {
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie"));
+}
+
+/// Credentials are scoped to an origin: any scheme/host/effective-port
+/// change on redirect strips them (dx1 finding 4).
+fn origin_changed(a: &Url, b: &Url) -> bool {
+    a.scheme != b.scheme || a.host != b.host || a.port != b.port
+}
+
+/// Destination policy on the *resolved socket address* (not the hostname
+/// string): private/loopback/link-local destinations are refused unless
+/// allow_private, including IPv4-mapped IPv6 forms. Applied at every
+/// fresh connect and to pooled-connection peer addresses at checkout
+/// (dx1 finding 3: hostname checks alone miss DNS rebinding/proxies).
+fn addr_allowed(addr: &std::net::SocketAddr, allow_private: bool) -> bool {
+    if allow_private { return true; }
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => !is_private_host(&v4.to_string()),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => !is_private_host(&v4.to_string()),
+            None => !is_private_host(&v6.to_string()),
+        },
+    }
+}
+
+fn conn_peer_allowed(conn: &Conn, allow_private: bool) -> bool {
+    let peer = match conn {
+        Conn::Http(s) => s.peer_addr(),
+        #[cfg(has_openssl)]
+        Conn::Tls(t) => t.stream.peer_addr(),
+    };
+    match peer {
+        Ok(addr) => addr_allowed(&addr, allow_private),
+        Err(_) => true, // cannot determine; connect-time check already ran
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,16 +365,17 @@ impl Conn {
     }
 }
 
-fn connect(u: &Url, timeout: Duration) -> Result<Conn, String> {
+fn connect(u: &Url, opts: &Options, timeout: Duration) -> Result<Conn, String> {
     if u.scheme == "https" {
         #[cfg(has_openssl)]
-        { TlsConn::connect(u, timeout).map(Conn::Tls) }
+        { TlsConn::connect(u, timeout, opts.allow_private).map(Conn::Tls) }
         #[cfg(not(has_openssl))]
         { let _ = timeout; Err("https unavailable: OpenSSL not found at build time".into()) }
     } else {
         let mut last_err: Option<std::io::Error> = None;
         let mut stream_opt: Option<TcpStream> = None;
         for a in resolve_cached(&u.host, u.port) {
+            if !addr_allowed(&a, opts.allow_private) { continue; }
             match TcpStream::connect(a) {
                 Ok(s) => { stream_opt = Some(s); break; }
                 Err(e) => last_err = Some(e),
@@ -427,7 +462,11 @@ fn read_response(conn: &mut Conn, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Se
     let (version, status, headers) = parse_head(&head);
     // Hooks receive framed body bytes; for gzip responses wrap the user
     // hook with an incremental inflater so callers see plaintext.
+    // Redirect bodies are not the accepted document: never fire hooks
+    // for them (dx1 finding 6).
+    let is_redirect = (300..400).contains(&status) && headers.contains_key("location");
     let eff_hook = match (&hook, headers.get("content-encoding").map(|v| v.to_lowercase()).as_deref()) {
+        _ if is_redirect => None,
         (Some(h), Some(enc)) if enc == "gzip" => Some(wrap_gunzip_hook(h.clone())),
         (Some(h), _) => Some(h.clone()),
         (None, _) => None,
@@ -644,7 +683,13 @@ extern "C" {
 struct ChunkInflater {
     zs: Box<ZStream>,
     failed: bool,
+    produced_total: usize,
 }
+
+/// Cumulative plaintext budget for streaming hooks (dx1 finding 5):
+/// past this the hook simply stops firing (body itself is unaffected).
+#[cfg(has_zlib)]
+const HOOK_PLAINTEXT_CAP: usize = 4 * 1024 * 1024;
 
 /// Only ever touched under its Mutex (inside wrap_gunzip_hook), so moving
 /// it between threads is safe.
@@ -656,7 +701,7 @@ impl ChunkInflater {
     fn new() -> Self {
         let mut zs: Box<ZStream> = Box::new(unsafe { std::mem::zeroed() });
         unsafe { inflateInit2_(&mut *zs, 31, zlibVersion(), std::mem::size_of::<ZStream>() as i32); }
-        Self { zs, failed: false }
+        Self { zs, failed: false, produced_total: 0 }
     }
     fn feed(&mut self, data: &[u8], cb: &dyn Fn(&[u8])) {
         if self.failed || data.is_empty() { return; }
@@ -669,7 +714,11 @@ impl ChunkInflater {
                 self.zs.avail_out = out.len() as u32;
                 let r = inflate(&mut *self.zs, 0);
                 let produced = out.len() - self.zs.avail_out as usize;
-                if produced > 0 { cb(&out[..produced]); }
+                if produced > 0 {
+                    self.produced_total += produced;
+                    if self.produced_total > HOOK_PLAINTEXT_CAP { self.failed = true; break; }
+                    cb(&out[..produced]);
+                }
                 if r == 1 { break; } // Z_STREAM_END
                 if r != 0 {
                     if std::env::var_os("DIXIE_SPEC_DEBUG").is_some() { eprintln!("[spec] inflate failed r={r} avail_in={} data_len={}", self.zs.avail_in, data.len()); }
@@ -786,9 +835,17 @@ fn shared_ctx() -> *mut c_void {
 static SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, u16), usize>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// Apply the cached session for (host, port) to a fresh SSL object.
+/// The cache lock is held across SSL_set_session: a concurrent
+/// capture_session replacement must not free the borrowed SSL_SESSION
+/// between lookup and use (dx1 critical: use-after-free race).
 #[cfg(has_openssl)]
-fn session_take(host: &str, port: u16) -> *mut c_void {
-    SESSIONS.lock().ok().and_then(|m| m.get(&(host.to_string(), port)).copied()).unwrap_or(0) as *mut c_void
+fn session_apply(ssl: *mut c_void, host: &str, port: u16) {
+    if let Ok(m) = SESSIONS.lock() {
+        if let Some(s) = m.get(&(host.to_string(), port)).copied() {
+            unsafe { SSL_set_session(ssl, s as *mut c_void); }
+        }
+    }
 }
 
 #[cfg(has_openssl)]
@@ -837,7 +894,7 @@ unsafe impl Send for TlsConn {}
 
 #[cfg(has_openssl)]
 impl TlsConn {
-    fn connect(u: &Url, timeout: Duration) -> Result<Self, String> {
+    fn connect(u: &Url, timeout: Duration, allow_private: bool) -> Result<Self, String> {
         unsafe {
             // DIXIE_NET_TIMING=1: per-phase connect breakdown (diagnostics).
             let timing = std::env::var_os("DIXIE_NET_TIMING").is_some();
@@ -848,6 +905,7 @@ impl TlsConn {
             let mut last_err: Option<std::io::Error> = None;
             let mut stream_opt: Option<TcpStream> = None;
             for a in &addrs {
+                if !addr_allowed(a, allow_private) { continue; }
                 match TcpStream::connect(a) {
                     Ok(s) => { stream_opt = Some(s); break; }
                     Err(e) => last_err = Some(e),
@@ -870,8 +928,7 @@ impl TlsConn {
             SSL_ctrl(ssl, 55, 0, host_c.as_ptr() as *mut c_void); // SSL_CTRL_SET_TLSEXT_HOSTNAME
             SSL_set1_host(ssl, host_c.as_ptr());
             // Resumption: offer the cached session for this host, if any.
-            let sess = session_take(&u.host, u.port);
-            if !sess.is_null() { SSL_set_session(ssl, sess); }
+            session_apply(ssl, &u.host, u.port);
             SSL_set_fd(ssl, stream.as_raw_fd());
             if SSL_connect(ssl) != 1 {
                 let m = tls_err_str("TLS handshake failed");
@@ -879,7 +936,8 @@ impl TlsConn {
                 return Err(m);
             }
             if timing {
-                eprintln!("[net-timing] {} addrs={} resolve={}ms tcp={}ms ctx={}ms handshake={}ms verify={}", u.host, addrs.len(), t_resolve, t_tcp, t_ctx, t0.elapsed().as_millis(), SSL_get_verify_result(ssl));
+                let t_end = t0.elapsed().as_millis();
+                eprintln!("[net-timing] {} addrs={} resolve={}ms tcp={}ms ctx={}ms handshake={}ms verify={}", u.host, addrs.len(), t_resolve, t_tcp.saturating_sub(t_resolve), t_ctx.saturating_sub(t_tcp), t_end.saturating_sub(t_ctx), SSL_get_verify_result(ssl));
             }
             let verify = SSL_get_verify_result(ssl);
             if verify != 0 {
