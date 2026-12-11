@@ -94,9 +94,13 @@ def find_chromium(explicit=None):
         str(home / ".cache/ms-playwright" / "chromium_headless_shell-*" / "chrome-linux" / "headless_shell"),
     ]
     for pat in patterns:
-        hits = sorted(glob.glob(pat))
+        hits = glob.glob(pat)
         if hits:
-            return hits[-1]
+            # Numeric revision sort (lexical puts 999 above 1200).
+            def rev(p):
+                m = re.search(r"-(\d+)", p)
+                return int(m.group(1)) if m else 0
+            return sorted(hits, key=rev)[-1]
     for c in CHROMIUM_CANDIDATES:
         if Path(c).exists() or shutil.which(c):
             return c
@@ -119,7 +123,7 @@ def engine_commands(url, engines, dixie_rust, dixie_ts_dist, chrome, chromium=No
     if "chromium" in engines and chromium:
         # Playwright headless-shell binaries are headless by construction
         # and reject/ignore --headless; full Chromium needs the flag.
-        if "headless" in chromium:
+        if "headless" in Path(chromium).name:
             cmds["chromium-headless"] = [chromium, "--no-sandbox",
                                          "--virtual-time-budget=8000", "--dump-dom", url]
         else:
