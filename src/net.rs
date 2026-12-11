@@ -538,6 +538,14 @@ fn connect(u: &Url, opts: &Options, timeout: Duration) -> Result<Conn, String> {
     }
 }
 
+/// Warm the shared SSL_CTX on a background thread so CA-bundle loading
+/// overlaps DNS/TCP instead of serializing after connect (dx2 V4 item:
+/// measured ctx=5-12ms on the first connection of every process).
+pub fn warm_ctx() {
+    #[cfg(has_openssl)]
+    { let _ = shared_ctx(); }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP/1.1 response framing
 // ---------------------------------------------------------------------------
@@ -1370,6 +1378,22 @@ mod tests {
             .expect("second address must be tried after first fails");
         drop(s);
         assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn fetch_expired_deadline_never_connects() {
+        // Worker-entry side of dx1's admission rule: net::fetch with an
+        // already-expired absolute deadline must fail without dialing.
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        live.set_nonblocking(true).unwrap();
+        let addr = live.local_addr().unwrap();
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        let opts = Options { allow_private: true, timeout_ms: 5000, deadline: Some(past), ..Default::default() };
+        assert!(fetch(&format!("http://{addr}/"), &opts).is_err());
+        match live.accept() {
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expired-deadline fetch must not connect, got {other:?}"),
+        }
     }
 
     #[test]

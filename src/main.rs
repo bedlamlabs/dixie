@@ -590,6 +590,17 @@ struct SpecState {
     sopts: net::Options,
     auth: Vec<(String, String)>,
     stopped: bool,
+    /// Whether the one deferred same-origin slot has been used (below).
+    deferred_first: bool,
+}
+
+fn origin_of(u: &str) -> String {
+    // Parsed scheme/host/effective-port (dx1/dx2 minor): equivalent
+    // spellings (case, default port) compare equal.
+    match net::parse_url(u) {
+        Ok(p) => format!("{}://{}:{}", p.scheme, p.host, p.port),
+        Err(_) => String::new(),
+    }
 }
 
 const SPEC_MAX_SCRIPTS: usize = 16;
@@ -600,7 +611,7 @@ impl SpecState {
             pending: Vec::new(), seen: std::collections::HashSet::new(),
             results: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handles: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            base, sopts, auth, stopped: false,
+            base, sopts, auth, stopped: false, deferred_first: false,
         }
     }
 
@@ -668,6 +679,19 @@ impl SpecState {
         }
         let url = net::resolve(&self.base, &src);
         if !self.seen.insert(url.clone()) { return; }
+        // V4 (dx1 candidate 1, measured): the first SAME-origin candidate
+        // is deferred to the collector's miss wave, where it reuses the
+        // just-recycled HTML connection instead of paying a fresh TLS
+        // handshake milliseconds before the HTML tail ends. Paired A/B:
+        // speculation-off beat speculation-on by 29ms median on MHD
+        // (CI excludes zero). Later/cross-origin candidates still
+        // speculate immediately (slow-drip overlap preserved). The
+        // deferred URL is document-confirmed by the collector before
+        // any fetch, with per-request auth/peer policy applied there.
+        if !self.deferred_first && origin_of(&url) == origin_of(&self.base) && !origin_of(&url).is_empty() && std::env::var_os("DIXIE_NO_DEFER").is_none() {
+            self.deferred_first = true;
+            return;
+        }
         let mut sopts = self.sopts.clone();
         sopts.headers = auth_headers_for(&url, &self.auth);
         let results = self.results.clone();
@@ -762,7 +786,10 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
     } else if input.starts_with("http://") || input.starts_with("https://") {
         let headers = auth_headers_for(input, &resolved_auth);
         let mut nopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers, block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![], deadline: None, byte_budget: None };
-        if !o.no_js {
+        // DIXIE_NO_SPECULATION: diagnostic switch (dx1 V4 candidate-1
+        // falsification) — disables streaming speculation only; ordinary
+        // document-confirmed parallel fetching is preserved.
+        if !o.no_js && std::env::var_os("DIXIE_NO_SPECULATION").is_none() {
             let sopts_spec = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![], deadline: None, byte_budget: None };
             let sc = std::sync::Arc::new(std::sync::Mutex::new(SpecState::new(input.to_string(), sopts_spec, resolved_auth.clone())));
             let hook = {
@@ -1281,6 +1308,13 @@ fn semantic_view(doc: &Doc, title: &str) -> String {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let o = parse_args(&argv);
+    // Warm shared SSL_CTX on a side thread ONLY for https renders
+    // (dx2: an unconditional spawn races process::exit on --version
+    // and other fast commands while OpenSSL initializes). Best-effort:
+    // fallible spawn, lazy init fallback intact.
+    if o.url.starts_with("https://") {
+        let _ = std::thread::Builder::new().spawn(|| net::warm_ctx());
+    }
     std::process::exit(run(&o));
 }
 
@@ -1741,6 +1775,19 @@ mod tests {
     }
 
     #[test]
+    fn spec_defers_first_same_origin_candidate() {
+        // V4: first same-origin candidate defers to the collector miss
+        // wave (pooled HTML connection reuse); later same-origin and
+        // cross-origin candidates still speculate immediately.
+        let mut sc = spec_state();
+        sc.feed(b"<script src=\"/a.js\"></script><script src=\"/b.js\"></script><script src=\"http://127.0.0.1:11/c.js\"></script>");
+        let handles = sc.handles.lock().unwrap();
+        assert!(!handles.contains_key("http://127.0.0.1:9/a.js"), "first same-origin must be deferred");
+        assert!(handles.contains_key("http://127.0.0.1:9/b.js"), "second same-origin speculates");
+        assert!(handles.contains_key("http://127.0.0.1:11/c.js"), "cross-origin first speculates");
+    }
+
+    #[test]
     fn auth_conf_parsing_and_host_match() {
         let text = "# comment\nhost jobsift.app bearer tok123\nhost thriveos.pro login https://thriveos.pro/api/auth/login playwright@bedl.am env:DIXIE_THRIVEOS_PASSWORD\nhost api.example.com login https://api.example.com/login a@bedl.am file:/tmp/pw\n";
         let entries = parse_auth_conf(text);
@@ -1787,8 +1834,12 @@ mod tests {
         st.feed(b"<html><scr");
         st.feed(b"ipt src=\"/a.js\">hello</scr");
         st.feed(b"ipt src=\"/a.js\"><script type=\"application/ld+json\" src=\"/j.js\">");
-        assert_eq!(st.handles.lock().unwrap().len(), 1, "duplicate and ld+json scripts must not spawn");
+        // First same-origin candidate is deferred to the collector
+        // (V4 defer-first); duplicate + ld+json must not spawn either.
+        assert_eq!(st.handles.lock().unwrap().len(), 0, "deferred first + duplicate + ld+json must not spawn");
         assert!(st.seen.contains("http://127.0.0.1:9/a.js"));
+        st.feed(b"<script src=\"/b.js\">");
+        assert_eq!(st.handles.lock().unwrap().len(), 1, "second distinct script speculates");
         join_all_specs(&st);
     }
 
@@ -1798,7 +1849,9 @@ mod tests {
         st.feed(b"<script src=\"/partial.js\"");
         assert_eq!(st.handles.lock().unwrap().len(), 0);
         st.feed(b" >");
-        assert_eq!(st.handles.lock().unwrap().len(), 1);
+        // Completed tag is the first same-origin candidate: deferred.
+        assert_eq!(st.handles.lock().unwrap().len(), 0);
+        assert!(st.seen.contains("http://127.0.0.1:9/partial.js"));
         join_all_specs(&st);
     }
 

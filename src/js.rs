@@ -71,6 +71,7 @@ extern "C" {
     fn JS_NewAtom(ctx: *mut JSContext, str: *const c_char) -> u32;
     fn JS_SetInterruptHandler(rt: *mut JSRuntime, cb: Option<JSInterruptHandler>, opaque: *mut c_void);
     fn JS_ExecutePendingJob(rt: *mut JSRuntime, pctx: *mut *mut JSContext) -> c_int;
+    fn JS_NewPromiseCapability(ctx: *mut JSContext, resolving_funcs: *mut JSValue) -> JSValue;
     fn JS_GetRuntime(ctx: *mut JSContext) -> *mut JSRuntime;
     fn JS_NewArray(ctx: *mut JSContext) -> JSValue;
     fn JS_SetModuleLoaderFunc(rt: *mut JSRuntime, module_normalize: Option<JSModuleNormalizeFunc>, module_loader: Option<JSModuleLoaderFunc>, opaque: *mut c_void);
@@ -165,11 +166,11 @@ unsafe fn execute_injected_script(ctx: *mut JSContext, id: usize) {
     });
     let has_src = src.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
     let code = if has_src {
-        let (base, allow_private, remaining_ms) = with_state(|st| {
-            (st.base_url.clone(), st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)
+        let (base, allow_private, remaining_ms, page_deadline, budget) = with_state(|st| {
+            (st.base_url.clone(), st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64, Some(st.deadline), Some(st.fetch_budget.clone()))
         });
         let full = net::resolve(&base, src.as_deref().unwrap_or(""));
-        let mut opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+        let mut opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, deadline: page_deadline, byte_budget: budget, ..Default::default() };
         opts.headers = scoped_auth_headers(&full, &auth_from_state());
         match net::fetch(&full, &opts) {
             Ok(resp) => resp.text_lossy(),
@@ -215,8 +216,7 @@ unsafe fn execute_injected_script(ctx: *mut JSContext, id: usize) {
     }
     JS_FreeValue(ctx, r);
     let rt = JS_GetRuntime(ctx);
-    let mut pctx: *mut JSContext = ctx;
-    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+    drain_jobs_bounded(ctx, rt);
 }
 
 // Run any sweep a JS mutation requested. Called at shallow stack points
@@ -375,11 +375,11 @@ unsafe extern "C" fn module_loader(ctx: *mut JSContext, module_name: *const c_ch
         Some(b) => b,
         None => {
             // page fetch options: remaining deadline budget; SSRF policy from PageState
-            let (allow_private, remaining_ms) = STATE.try_with(|s| {
+            let (allow_private, remaining_ms, page_deadline, budget) = STATE.try_with(|s| {
                 let b = s.borrow();
-                b.as_ref().map(|st| (st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)).unwrap_or((false, 0))
-            }).unwrap_or((false, 0));
-            let mut opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+                b.as_ref().map(|st| (st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64, Some(st.deadline), Some(st.fetch_budget.clone()))).unwrap_or((false, 0, None, None))
+            }).unwrap_or((false, 0, None, None));
+            let mut opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, deadline: page_deadline, byte_budget: budget, ..Default::default() };
             opts.headers = scoped_auth_headers(&name, &auth_from_state());
             let t_fetch = Instant::now();
             let resp = match net::fetch(&name, &opts) {
@@ -453,7 +453,7 @@ pub struct PageState {
     console: Vec<String>,
     errors: Vec<String>,
     listeners: HashMap<usize, Vec<JSValue>>,
-    timers: Vec<(JSValue, Vec<JSValue>)>,
+    timers: Vec<(std::time::Instant, JSValue, Vec<JSValue>)>,
     store: HashMap<String, String>,
     auth: Vec<(String, String)>,
     loader_ms: u64,
@@ -480,6 +480,50 @@ pub struct PageState {
     // chain (listener call -> appendChild -> ... ), which exhausts the
     // C stack when injected scripts recurse (real-world gtag builds do).
     pending_sweep: bool,
+    // Concurrent fetch() jobs (dx2 V4 item 1): id -> (resolve, reject).
+    fetch_jobs: std::collections::HashMap<usize, (JSValue, JSValue)>,
+    fetch_queue: std::collections::VecDeque<QueuedFetch>,
+    fetch_tx: Option<std::sync::mpsc::Sender<(usize, String)>>,
+    fetch_rx: Option<std::sync::mpsc::Receiver<(usize, String)>>,
+    fetch_next_id: usize,
+    fetch_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fetch_wait_ms: u64,
+    // Terminal admission closure (dx1): set at settle-all entry; async
+    // admission and queued dispatch check it before launching workers.
+    fetch_closed: bool,
+    fetch_alive: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct QueuedFetch {
+    url: String,
+    opts: net::Options,
+    resolve: JSValue,
+    reject: JSValue,
+}
+
+const MAX_CONCURRENT_FETCH: usize = 6;
+/// Hard cap on pending page fetches (active + queued); beyond it new
+/// fetch() calls settle immediately with an error (dx1/dx2 bound).
+const MAX_PENDING_FETCH: usize = 256;
+
+thread_local! {
+    /// Test-only spawn-failure injection for start_fetch_job.
+    static FAIL_FETCH_SPAWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// URL safe for diagnostic logs: strip userinfo, query, and fragment.
+fn loggable_url(u: &str) -> String {
+    let mut out = u.to_string();
+    if let Some(i) = out.find('#') { out.truncate(i); }
+    if let Some(i) = out.find('?') { out.truncate(i); }
+    if let Some(scheme_end) = out.find("://") {
+        let rest = &out[scheme_end + 3..];
+        if let Some(at) = rest.find('@') {
+            let before = out[..scheme_end + 3].to_string();
+            out = format!("{}{}", before, &rest[at + 1..]);
+        }
+    }
+    out
 }
 
 impl PageState {
@@ -1002,7 +1046,11 @@ unsafe extern "C" fn set_timeout_fn(ctx: *mut JSContext, _this: JSValue, argc: c
         if argc > 2 {
             for i in 2..argc { args.push(JS_DupValue(ctx, *argv.add(i as usize))); }
         }
-        let id = with_state(|st| { st.timers.push((f, args)); st.timers.len() });
+        let delay_ms: u64 = if argc > 1 {
+            to_string(ctx, *argv.add(1)).parse::<f64>().map(|v| if v > 0.0 { v as u64 } else { 0 }).unwrap_or(0)
+        } else { 0 };
+        let due = Instant::now() + Duration::from_millis(delay_ms.min(86_400_000));
+        let id = with_state(|st| { st.timers.push((due, f, args)); st.timers.len() });
         return new_int(id as i32);
     }
     UNDEFINED
@@ -1082,27 +1130,375 @@ unsafe extern "C" fn store_remove(ctx: *mut JSContext, _this: JSValue, argc: c_i
     if argc >= 1 { let k = to_string(ctx, *argv); with_state(|st| { st.store.remove(&k); }); }
     UNDEFINED
 }
-unsafe extern "C" fn fetch_sync(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
-    if argc < 1 { return new_string(ctx, "{\"error\":\"fetch requires url\"}"); }
-    let raw_url = to_string(ctx, *argv);
-    let (base, allow_private) = with_state(|st| (st.base_url.clone(), st.allow_private));
-    let url = net::resolve(&base, &raw_url);
-    let mut opts = net::Options { timeout_ms: 10_000, allow_private, ..Default::default() };
-    opts.headers = scoped_auth_headers(&url, &auth_from_state());
-    match net::fetch(&url, &opts) {
+fn fetch_payload(url: &str, opts: &net::Options) -> String {
+    let t_fetch = Instant::now();
+    let result = net::fetch(url, opts);
+    if std::env::var_os("DIXIE_FETCH_TIMING").is_some() {
+        eprintln!("[fetch] {}ms {}", t_fetch.elapsed().as_millis(), loggable_url(url));
+    }
+    match result {
         Ok(resp) => {
             let body = resp.text_lossy();
-            let payload = format!(
+            format!(
                 "{{\"ok\":{},\"status\":{},\"url\":\"{}\",\"body\":{}}}",
                 resp.status >= 200 && resp.status < 300,
                 resp.status,
                 json_escape(&resp.final_url),
                 json_string(&body)
-            );
-            new_string(ctx, &payload)
+            )
         }
-        Err(e) => new_string(ctx, &format!("{{\"error\":{}}}", json_string(&e))),
+        Err(e) => format!("{{\"error\":{}}}", json_string(&e)),
     }
+}
+
+unsafe extern "C" fn fetch_sync(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return new_string(ctx, "{\"error\":\"fetch requires url\"}"); }
+    let raw_url = to_string(ctx, *argv);
+    let (base, allow_private) = with_state(|st| (st.base_url.clone(), st.allow_private));
+    let url = net::resolve(&base, &raw_url);
+    let (deadline, budget) = with_state(|st| (st.deadline, st.fetch_budget.clone()));
+    let mut opts = net::Options { timeout_ms: deadline.saturating_duration_since(Instant::now()).as_millis() as u64, allow_private, deadline: Some(deadline), byte_budget: Some(budget), ..Default::default() };
+    opts.headers = scoped_auth_headers(&url, &auth_from_state());
+    new_string(ctx, &fetch_payload(&url, &opts))
+}
+
+/// Settle one fetch promise with a payload string (the JS shim turns
+/// error payloads into rejections). Frees every ref exactly once.
+unsafe fn settle_fetch(ctx: *mut JSContext, resolve: JSValue, reject: JSValue, payload: &str) {
+    let a = new_string(ctx, payload);
+    let r = JS_Call(ctx, resolve, UNDEFINED, 1, &a);
+    JS_FreeValue(ctx, r);
+    JS_FreeValue(ctx, a);
+    JS_FreeValue(ctx, resolve);
+    JS_FreeValue(ctx, reject);
+}
+
+fn fetch_error_payload(msg: &str) -> String {
+    format!("{{\"error\":{}}}", json_string(msg))
+}
+
+/// Start one network fetch on a worker thread (dx2 V4 item 1: concurrent
+/// fetch()). Admission is closed at expiry HERE (dispatch), and the
+/// worker re-checks at entry before dialing; the absolute page deadline
+/// and a shared byte budget travel in opts so net::fetch bounds the
+/// whole operation. Spawn failure settles immediately through the same
+/// VM path (no stranded job). Excess work is queued by the caller.
+unsafe fn start_fetch_job(ctx: *mut JSContext, url: String, mut opts: net::Options, resolve: JSValue, reject: JSValue) {
+    let deadline = with_state(|st| st.deadline);
+    if Instant::now() > deadline {
+        settle_fetch(ctx, resolve, reject, &fetch_error_payload("fetch deadline exceeded"));
+        return;
+    }
+    opts.deadline = Some(deadline);
+    opts.byte_budget = Some(with_state(|st| st.fetch_budget.clone()));
+    opts.timeout_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+    let (id, tx, alive) = with_state(|st| {
+        let id = st.fetch_next_id;
+        st.fetch_next_id += 1;
+        if st.fetch_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, String)>();
+            st.fetch_tx = Some(tx);
+            st.fetch_rx = Some(rx);
+        }
+        let tx = st.fetch_tx.clone().unwrap();
+        st.fetch_jobs.insert(id, (resolve, reject));
+        (id, tx, st.fetch_alive.clone())
+    });
+    alive.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let alive_t = alive.clone();
+    let spawned: Result<std::thread::JoinHandle<()>, std::io::Error> = if FAIL_FETCH_SPAWNER.with(|f| f.get()) {
+        Err(std::io::Error::new(std::io::ErrorKind::Other, "injected spawn failure"))
+    } else {
+        std::thread::Builder::new().spawn(move || {
+            let alive = alive_t;
+            if std::env::var_os("DIXIE_FETCH_TIMING").is_some() {
+                eprintln!("[fetch-start] {}", loggable_url(&url));
+            }
+            // Worker-entry admission: recompute at dial time, never dial
+            // on a stale budget after the caller has moved on.
+            let payload = if Instant::now() > deadline {
+                fetch_error_payload("fetch deadline exceeded")
+            } else {
+                fetch_payload(&url, &opts)
+            };
+            alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx.send((id, payload));
+        })
+    };
+    if let Err(e) = spawned {
+        alive.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let job = with_state(|st| st.fetch_jobs.remove(&id));
+        if let Some((resolve, reject)) = job {
+            settle_fetch(ctx, resolve, reject, &fetch_error_payload(&format!("fetch spawn failed: {e}")));
+        }
+    }
+}
+
+/// Concurrent fetch() entry point: returns a pending promise immediately;
+/// the network runs on a bounded worker (excess requests queue, capped).
+/// Admission closes at the page deadline and at the pending cap — both
+/// settle immediately with an error payload instead of enqueueing.
+/// Promises settle exactly once at pump points in drain_fetch_jobs.
+unsafe extern "C" fn fetch_async(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    let mut funcs = [UNDEFINED, UNDEFINED];
+    let promise = JS_NewPromiseCapability(ctx, funcs.as_mut_ptr());
+    if is_error(ctx, promise) { return promise; }
+    let (resolve, reject) = (funcs[0], funcs[1]);
+    if argc < 1 {
+        settle_fetch(ctx, resolve, reject, "{\"error\":\"fetch requires url\"}");
+        return promise;
+    }
+    let raw_url = to_string(ctx, *argv);
+    let (base, allow_private, deadline) = with_state(|st| (st.base_url.clone(), st.allow_private, st.deadline));
+    if Instant::now() > deadline {
+        settle_fetch(ctx, resolve, reject, &fetch_error_payload("fetch deadline exceeded"));
+        return promise;
+    }
+    if with_state(|st| st.fetch_closed) {
+        settle_fetch(ctx, resolve, reject, &fetch_error_payload("fetch admission closed"));
+        return promise;
+    }
+    let url = net::resolve(&base, &raw_url);
+    let mut opts = net::Options { timeout_ms: deadline.saturating_duration_since(Instant::now()).as_millis() as u64, allow_private, ..Default::default() };
+    opts.headers = scoped_auth_headers(&url, &auth_from_state());
+    let pending = with_state(|st| st.fetch_jobs.len() + st.fetch_queue.len());
+    if pending >= MAX_PENDING_FETCH {
+        settle_fetch(ctx, resolve, reject, &fetch_error_payload("fetch queue full"));
+        return promise;
+    }
+    if pending < MAX_CONCURRENT_FETCH {
+        start_fetch_job(ctx, url, opts, resolve, reject);
+    } else {
+        with_state(|st| st.fetch_queue.push_back(QueuedFetch { url, opts, resolve, reject }));
+    }
+    promise
+}
+
+/// Drain microtasks AND any injected scripts they added, until neither
+/// progresses (dx1: fetch continuations that append scripts must be
+/// swept at the same checkpoint, before actions and before extraction).
+fn past_deadline() -> bool {
+    with_state(|st| Instant::now() > st.deadline)
+}
+
+/// Execute pending jobs with a deadline check BETWEEN jobs, so a long
+/// chain of short microtasks cannot starve the page deadline (dx1).
+/// Returns true if any job ran.
+unsafe fn drain_jobs_bounded(ctx: *mut JSContext, rt: *mut JSRuntime) -> bool {
+    let mut pctx: *mut JSContext = ctx;
+    let mut any = false;
+    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {
+        any = true;
+        if past_deadline() { break; }
+    }
+    any
+}
+
+unsafe fn pump_microtasks_and_sweep(ctx: *mut JSContext, rt: *mut JSRuntime) {
+    loop {
+        if past_deadline() { break; }
+        let mut progressed = drain_jobs_bounded(ctx, rt);
+        if with_state(|st| st.pending_sweep) {
+            flush_pending_sweep(ctx);
+            progressed = true;
+        }
+        if !progressed { break; }
+    }
+}
+
+/// Settle completed fetch promises. With wait=true, block for the NEXT
+/// single completion, settle it, run its continuations (microtasks +
+/// injected-script sweep), then RETURN to the outer scheduler — never
+/// loop wait-for-all internally, so timers that become runnable during
+/// a continuation are seen by the outer loops immediately (dx1
+/// scheduler hold). Deadline expiry settles everything remaining.
+/// due_bound bounds the wait by the earliest eligible timer due.
+unsafe fn drain_fetch_jobs(ctx: *mut JSContext, rt: *mut JSRuntime, wait: bool, due_bound: Option<Instant>) {
+    // Start queued fetches while slots are free; close dispatch at expiry.
+    loop {
+        let (expired, closed) = with_state(|st| (Instant::now() > st.deadline, st.fetch_closed));
+        if expired || closed {
+            let q = with_state(|st| st.fetch_queue.pop_front());
+            match q {
+                Some(q) => settle_fetch(ctx, q.resolve, q.reject, &fetch_error_payload(if closed { "fetch admission closed" } else { "fetch deadline exceeded" })),
+                None => break,
+            }
+            continue;
+        }
+        let next = with_state(|st| {
+            if st.fetch_jobs.len() < MAX_CONCURRENT_FETCH {
+                st.fetch_queue.pop_front()
+            } else { None }
+        });
+        match next {
+            Some(q) => start_fetch_job(ctx, q.url, q.opts, q.resolve, q.reject),
+            None => break,
+        }
+    }
+    // Settle everything already completed.
+    let mut settled_any = false;
+    loop {
+        let got = with_state(|st| match st.fetch_rx.as_ref() {
+            Some(rx) => rx.try_recv().ok(),
+            None => None,
+        });
+        match got {
+            Some((id, payload)) => {
+                let job = with_state(|st| st.fetch_jobs.remove(&id));
+                if let Some((resolve, reject)) = job {
+                    settle_fetch(ctx, resolve, reject, &payload);
+                }
+                settled_any = true;
+            }
+            None => break,
+        }
+    }
+    if settled_any {
+        pump_microtasks_and_sweep(ctx, rt);
+        return;
+    }
+    if !wait { return; }
+    let pending = with_state(|st| st.fetch_jobs.len() + st.fetch_queue.len());
+    if pending == 0 { return; }
+    if with_state(|st| Instant::now() > st.deadline) {
+        settle_all_fetch_error(ctx, rt);
+        return;
+    }
+    // Block briefly for the NEXT completion, settle exactly that one
+    // (recv_timeout CONSUMES the message — never discard it), pump, and
+    // return to the outer scheduler checkpoint.
+    // Bound the wait by the page deadline AND the earliest pending
+    // timer due time (dx1): a timer becoming due during the wait must
+    // regain the scheduler at its due boundary, before any later
+    // network completion is settled.
+    // due_bound is the earliest ELIGIBLE timer due (dx1): callers pass
+    // None when timers are capped or not dispatched in this loop
+    // (finish_fetch_jobs), so an overdue-but-capped timer can never pin
+    // the wait at zero and busy-poll the channel.
+    let chunk = {
+        let now_i = Instant::now();
+        let deadline_left = with_state(|st| st.deadline.saturating_duration_since(now_i));
+        let mut c = deadline_left.min(Duration::from_millis(25));
+        if let Some(due) = due_bound {
+            c = c.min(due.saturating_duration_since(now_i));
+        }
+        // 1ms floor: a 0ms re-arming timer must not turn the wait into
+        // a pure poll; then clamp to the remaining deadline (dx1).
+        if c > Duration::ZERO && c < Duration::from_millis(1) { c = Duration::from_millis(1); }
+        c.min(deadline_left)
+    };
+    let t_chunk = Instant::now();
+    let woke = with_state(|st| match st.fetch_rx.as_ref() {
+        Some(rx) => rx.recv_timeout(chunk).ok(),
+        None => None,
+    });
+    with_state(|st| st.fetch_wait_ms += t_chunk.elapsed().as_millis() as u64);
+    if let Some((id, payload)) = woke {
+        let job = with_state(|st| st.fetch_jobs.remove(&id));
+        if let Some((resolve, reject)) = job {
+            settle_fetch(ctx, resolve, reject, &payload);
+            pump_microtasks_and_sweep(ctx, rt);
+        }
+    }
+}
+
+/// Deadline settle-all: every pending job/queued fetch resolves with an
+/// error payload (the JS shim turns it into a rejection), exactly once.
+unsafe fn settle_all_fetch_error(ctx: *mut JSContext, rt: *mut JSRuntime) {
+    // Terminal admission closure BEFORE settling: rejection handlers
+    // pumped below may attempt follow-up fetches; they must error-settle
+    // without launching workers (dx1).
+    with_state(|st| st.fetch_closed = true);
+    if std::env::var_os("DIXIE_FETCH_TIMING").is_some() {
+        eprintln!("[fetch-drain] deadline settle: jobs={:?} queued={}", with_state(|st| st.fetch_jobs.keys().cloned().collect::<Vec<_>>()), with_state(|st| st.fetch_queue.len()));
+    }
+    let jobs: Vec<(JSValue, JSValue)> = with_state(|st| {
+        let mut v: Vec<(JSValue, JSValue)> = st.fetch_jobs.drain().map(|(_, v)| v).collect();
+        while let Some(q) = st.fetch_queue.pop_front() { v.push((q.resolve, q.reject)); }
+        v
+    });
+    for (resolve, reject) in jobs {
+        settle_fetch(ctx, resolve, reject, &fetch_error_payload("fetch deadline exceeded"));
+    }
+    pump_microtasks_and_sweep(ctx, rt);
+}
+
+/// Bounded final cleanup, distinct from ordinary scheduling: drive
+/// pending fetches to quiescence one checkpoint at a time (outer loops
+/// still observe timers/deadline between checkpoints), ending with the
+/// deadline settle-all when the page deadline passes.
+unsafe fn finish_fetch_jobs(ctx: *mut JSContext, rt: *mut JSRuntime) {
+    loop {
+        drain_fetch_jobs(ctx, rt, false, None);
+        pump_microtasks_and_sweep(ctx, rt);
+        if !fetches_pending() { break; }
+        if with_state(|st| Instant::now() > st.deadline) {
+            settle_all_fetch_error(ctx, rt);
+            break;
+        }
+        drain_fetch_jobs(ctx, rt, true, None);
+        pump_microtasks_and_sweep(ctx, rt);
+    }
+}
+
+/// Run timers whose due instant has arrived (or, when force_all, ONE
+/// earliest-due group — the virtual-time jump used when no fetches are
+/// outstanding; the caller re-evaluates between groups). Deadline is
+/// checked between callbacks so
+/// repeated short callbacks cannot starve it; unrun timers are freed
+/// on expiry. Returns true if any timer ran.
+unsafe fn run_due_timers(ctx: *mut JSContext, rt: *mut JSRuntime, force_all: bool) -> bool {
+    let now = Instant::now();
+    let mut all = with_state(|st| std::mem::take(&mut st.timers));
+    if all.is_empty() { return false; }
+    all.sort_by_key(|(due, _, _)| *due);
+    let mut idx = 0;
+    if force_all {
+        // Virtual jump advances ONE earliest-due group, then the
+        // caller re-evaluates timers/network: callbacks extracted here
+        // must not leapfrog fetches or earlier timers that the group
+        // itself admits (dx1).
+        let first_due = all[0].0;
+        while idx < all.len() && all[idx].0 <= first_due { idx += 1; }
+    } else {
+        while idx < all.len() && all[idx].0 <= now { idx += 1; }
+    }
+    let future = all.split_off(idx);
+    if !future.is_empty() {
+        with_state(|st| {
+            let mut t = future;
+            t.extend(st.timers.drain(..));
+            st.timers = t;
+        });
+    }
+    let mut ran = false;
+    let mut iter = all.into_iter();
+    for (_due, f, args) in iter.by_ref() {
+        if with_state(|st| Instant::now() > st.deadline) {
+            JS_FreeValue(ctx, f);
+            for a in &args { JS_FreeValue(ctx, *a); }
+            for (_d2, f2, args2) in iter { JS_FreeValue(ctx, f2); for a in &args2 { JS_FreeValue(ctx, *a); } }
+            break;
+        }
+        let thisv = JS_NewObject(ctx);
+        let r = JS_Call(ctx, f, thisv, args.len() as c_int, if args.is_empty() { std::ptr::null() } else { args.as_ptr() });
+        if is_error(ctx, r) { let e = exception_string(ctx); with_state(|st| st.errors.push(e)); }
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, thisv);
+        JS_FreeValue(ctx, f);
+        for a in &args { JS_FreeValue(ctx, *a); }
+        ran = true;
+        pump_microtasks_and_sweep(ctx, rt);
+    }
+    ran
+}
+
+fn earliest_timer_due() -> Option<Instant> {
+    with_state(|st| st.timers.iter().map(|t| t.0).min())
+}
+
+fn fetches_pending() -> bool {
+    with_state(|st| !st.fetch_jobs.is_empty() || !st.fetch_queue.is_empty())
 }
 unsafe extern "C" fn match_media_fn(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
     eval_code(ctx, "({matches:false,media:'',addEventListener:function(){},addListener:function(){}})")
@@ -1146,8 +1542,7 @@ globalThis.window = globalThis;
 globalThis.__dixieTimers = [];
 class __Resp { constructor(j){ this.ok=j.ok; this.status=j.status; this.url=j.url; this._body=j.body||''; }
   async text(){ return this._body; } async json(){ return JSON.parse(this._body); } }
-globalThis.fetch = async function(u, o){ const raw = globalThis.__dixieFetch(String(u), o||{});
-  const j = JSON.parse(raw); if (j.error) throw new Error(j.error); return new __Resp(j); };
+globalThis.fetch = function(u, o){ return globalThis.__dixieFetchAsync(String(u), o||{}).then(raw=>{ const j = JSON.parse(raw); if (j.error) throw new Error(j.error); return new __Resp(j); }); };
 globalThis.localStorage = { getItem:k=>globalThis.__storeGet(String(k)) ?? null,
   setItem:(k,v)=>{globalThis.__storeSet(String(k),String(v));}, removeItem:k=>globalThis.__storeRemove(String(k)), clear:()=>{} };
 globalThis.sessionStorage = globalThis.localStorage;
@@ -1200,6 +1595,7 @@ pub struct Outcome {
     pub executed: usize,
     pub failed: usize,
     pub nav: Option<String>,
+    pub fetch_wait_ms: u64,
 }
 
 static mut ELEMENT_CLASS_ID: u32 = 0;
@@ -1275,6 +1671,15 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 win_listeners: HashMap::new(),
                 doc_obj: UNDEFINED,
                 pending_sweep: false,
+                fetch_jobs: HashMap::new(),
+                fetch_queue: std::collections::VecDeque::new(),
+                fetch_tx: None,
+                fetch_rx: None,
+                fetch_next_id: 0,
+                fetch_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(64 << 20)),
+                fetch_wait_ms: 0,
+                fetch_closed: false,
+                fetch_alive: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }));
         });
         JS_SetInterruptHandler(rt, Some(interrupt), std::ptr::null_mut());
@@ -1293,6 +1698,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         set_fn(ctx, global, "setTimeout", set_timeout_fn, 1);
         set_fn(ctx, global, "setInterval", set_timeout_fn, 1);
         set_fn(ctx, global, "__dixieFetch", fetch_sync, 1);
+        set_fn(ctx, global, "__dixieFetchAsync", fetch_async, 1);
         set_fn(ctx, global, "__storeGet", store_get, 1);
         set_fn(ctx, global, "__storeSet", store_set, 2);
         set_fn(ctx, global, "__storeRemove", store_remove, 1);
@@ -1367,31 +1773,49 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 out.executed += 1;
             }
             JS_FreeValue(ctx, r);
-            let mut pctx: *mut JSContext = ctx;
-            while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
-            flush_pending_sweep(ctx);
+            pump_microtasks_and_sweep(ctx, rt);
+            drain_fetch_jobs(ctx, rt, false, None);
         }
 
         let t_eval = t_eval_start.elapsed().as_millis();
         let t_actions_start = Instant::now();
+        // Pre-action quiescence (dx1): settle pending fetches before
+        // actions, but run already-pending timers BEFORE any blocking
+        // wait on fetches so a due timer is never delayed to the deadline.
+        {
+            let mut timer_rounds = 0u32;
+            let mut timers_capped = false;
+            loop {
+                if Instant::now() > deadline { break; }
+                drain_fetch_jobs(ctx, rt, false, None);
+                pump_microtasks_and_sweep(ctx, rt);
+                if !fetches_pending() { break; }
+                if !timers_capped && run_due_timers(ctx, rt, false) {
+                    timer_rounds += 1;
+                    // Cap stops TIMERS, never the wait (dx2): actions must
+                    // still run only after fetch quiescence/deadline.
+                    if timer_rounds > 100 { timers_capped = true; }
+                }
+                drain_fetch_jobs(ctx, rt, true, if timers_capped { None } else { earliest_timer_due() });
+                pump_microtasks_and_sweep(ctx, rt);
+            }
+        }
+
         // actions (click selectors)
         for action in &opts.actions {
             match action {
                 Action::Click(sel) => {
                     let hits = with_state(|st| st.doc().query_all(sel, st.doc().root));
                     if let Some(&h) = hits.first() { dispatch_click(ctx, h); }
-                    let mut pctx: *mut JSContext = ctx;
-                    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+                    drain_jobs_bounded(ctx, rt);
                 }
                 Action::Scroll => {
                     dispatch_scroll(ctx);
-                    let mut pctx: *mut JSContext = ctx;
-                    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+                    drain_jobs_bounded(ctx, rt);
                 }
                 Action::KeyDown(k) => {
                     dispatch_keydown(ctx, k);
-                    let mut pctx: *mut JSContext = ctx;
-                    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+                    drain_jobs_bounded(ctx, rt);
                 }
             }
         }
@@ -1400,31 +1824,92 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         let t_actions = t_actions_start.elapsed().as_millis();
         let t_pump_start = Instant::now();
 
-        // timer pump (timeouts + one round of intervals), bounded by deadline & rounds
-        for _round in 0..100 {
-            let timers: Vec<(JSValue, Vec<JSValue>)> = with_state(|st| {
-                let t = std::mem::take(&mut st.timers);
-                t
-            });
-            if timers.is_empty() { break; }
-            if Instant::now() > deadline { break; }
-            for (f, args) in timers {
-                let thisv = JS_NewObject(ctx);
-                let r = JS_Call(ctx, f, thisv, args.len() as c_int, if args.is_empty() { std::ptr::null() } else { args.as_ptr() });
-                if is_error(ctx, r) { let e = exception_string(ctx); with_state(|st| st.errors.push(e)); }
-                JS_FreeValue(ctx, r);
-                JS_FreeValue(ctx, thisv);
-                JS_FreeValue(ctx, f);
-                for a in &args { JS_FreeValue(ctx, *a); }
-                let mut pctx: *mut JSContext = ctx;
-                while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
-                flush_pending_sweep(ctx);
+        // timer pump (timeouts + one round of intervals), bounded by deadline & rounds.
+        // Due timers run BEFORE any blocking wait on fetches (dx1 ordering).
+        {
+            let mut timer_rounds = 0u32;
+            let mut timers_capped = false;
+            loop {
+                if Instant::now() > deadline { break; }
+                drain_fetch_jobs(ctx, rt, false, None);
+                pump_microtasks_and_sweep(ctx, rt);
+                if !timers_capped && run_due_timers(ctx, rt, false) {
+                    timer_rounds += 1;
+                    if timer_rounds > 100 { timers_capped = true; }
+                    if fetches_pending() {
+                        // Block briefly between timer rounds while network
+                        // work is outstanding: re-arming 0ms timers cannot
+                        // busy-spin, and their count stays bounded by the
+                        // wait slice, not the fetch duration (dx2).
+                        drain_fetch_jobs(ctx, rt, true, if timers_capped { None } else { earliest_timer_due() });
+                        pump_microtasks_and_sweep(ctx, rt);
+                    }
+                    continue;
+                }
+                if fetches_pending() {
+                    drain_fetch_jobs(ctx, rt, true, if timers_capped { None } else { earliest_timer_due() });
+                    pump_microtasks_and_sweep(ctx, rt);
+                    continue;
+                }
+                if !timers_capped && !with_state(|st| st.timers.is_empty()) {
+                    // Virtual-time jump: no fetches outstanding, advance
+                    // ONE earliest-due timer group regardless of delay
+                    // (pre-existing pump semantics), then re-evaluate.
+                    run_due_timers(ctx, rt, true);
+                    timer_rounds += 1;
+                    if timer_rounds > 100 { timers_capped = true; }
+                    continue;
+                }
+                break;
             }
+        }
+
+        // Final phase: alternate bounded fetch cleanup with
+        // single-group timer runs until quiescent, so timers scheduled
+        // by fetch continuations — and fetches those timers admit —
+        // are always pumped before teardown (never run fresh callbacks
+        // unconditionally after cleanup). If the round limit still
+        // leaves admitted fetches unsettled, report truncation and
+        // settle-close admission; unrun timers are dropped silently
+        // (pre-existing semantics, freed at teardown).
+        for _round in 0..100 {
+            finish_fetch_jobs(ctx, rt);
+            pump_microtasks_and_sweep(ctx, rt);
+            if !with_state(|st| st.timers.is_empty()) {
+                run_due_timers(ctx, rt, true);
+                pump_microtasks_and_sweep(ctx, rt);
+                continue;
+            }
+            if !fetches_pending() { break; }
+        }
+        if fetches_pending() {
+            with_state(|st| st.errors.push("scheduler: round limit reached with admitted fetches unsettled; truncated".to_string()));
+            settle_all_fetch_error(ctx, rt);
+            drain_fetch_jobs(ctx, rt, false, None);
+            pump_microtasks_and_sweep(ctx, rt);
+            if fetches_pending() { settle_all_fetch_error(ctx, rt); }
         }
 
         if phase_timing {
             let loader_ms = with_state(|st| st.loader_ms);
-            eprintln!("[timing] js phases setup={}ms eval={}ms (loader={}ms) actions={}ms pump={}ms", t_setup, t_eval, loader_ms, t_actions, t_pump_start.elapsed().as_millis());
+            let fetch_wait_ms = with_state(|st| st.fetch_wait_ms);
+            eprintln!("[timing] js phases setup={}ms eval={}ms (loader={}ms) fetch_wait={}ms actions={}ms pump={}ms", t_setup, t_eval, loader_ms, fetch_wait_ms, t_actions, t_pump_start.elapsed().as_millis());
+        }
+        // Account for fetch workers (dx1): wait - bounded - for detached
+        // workers to actually finish; distinguish finished from a
+        // wait that expired. Workers self-bound via opts.deadline, so
+        // this normally exits immediately; a still-running worker is
+        // recorded instead of silently abandoned past teardown.
+        {
+            let alive = with_state(|st| st.fetch_alive.clone());
+            let grace_end = Instant::now() + Duration::from_millis(500);
+            while alive.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < grace_end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let left = alive.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                with_state(|st| st.errors.push(format!("{left} fetch worker(s) still running at teardown")));
+            }
         }
         let (console, errors, nav, inj_executed, inj_failed) = STATE.with(|s| {
             let b = s.borrow_mut();
@@ -1439,6 +1924,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         // injected-script execution counts toward the same totals as collected scripts
         out.executed += inj_executed;
         out.failed += inj_failed;
+        out.fetch_wait_ms = with_state(|st| st.fetch_wait_ms);
 
         // release stored listener/timer refs before context teardown
         let stored: Vec<JSValue> = STATE.with(|s| {
@@ -1449,8 +1935,10 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 for (_, vec) in st.doc_listeners.drain() { vals.extend(vec); }
                 for (_, vec) in st.win_listeners.drain() { vals.extend(vec); }
                 vals.push(st.doc_obj);
-                let timers: Vec<(JSValue, Vec<JSValue>)> = std::mem::take(&mut st.timers);
-                for (f, args) in timers { vals.push(f); vals.extend(args); }
+                for (_, (resolve, reject)) in st.fetch_jobs.drain() { vals.push(resolve); vals.push(reject); }
+                for q in st.fetch_queue.drain(..) { vals.push(q.resolve); vals.push(q.reject); }
+                let timers: Vec<(std::time::Instant, JSValue, Vec<JSValue>)> = std::mem::take(&mut st.timers);
+                for (_due, f, args) in timers { vals.push(f); vals.extend(args); }
             }
             vals
         });
@@ -1635,6 +2123,285 @@ mod tests {
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
         let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![Action::KeyDown("Enter".to_string())], auth: vec![] });
         assert_eq!(doc.title(), "enter hit");
+    }
+
+    fn serve_local(delay_ms: u64) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        s.set_nonblocking(false).ok();
+                        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        if delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+                        let mut buf = [0u8; 2048];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn fetch_spawn_failure_rejects_and_recovers() {
+        // dx1 finding 2: spawn refusal must settle immediately (no
+        // stranded job) and release the slot for later fetches.
+        FAIL_FETCH_SPAWNER.with(|f| f.set(true));
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "fetch('http://127.0.0.1:9/api').then(()=>{document.getElementById('t').textContent='OK'}).catch(e=>{document.getElementById('t').textContent='REJ:'+e.message})";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, "http://127.0.0.1/", &RunOpts { timeout_ms: 3000, allow_private: true, actions: vec![], auth: vec![] });
+        FAIL_FETCH_SPAWNER.with(|f| f.set(false));
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("REJ:") && txt.contains("spawn"), "spawn failure must reject with spawn error, got: {txt}");
+        // Slot released: a later fetch proceeds to real network attempt
+        // (closed port -> connect error, NOT spawn error).
+        let mut doc2 = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let _out2 = execute(&mut doc2, &scripts, "http://127.0.0.1/", &RunOpts { timeout_ms: 3000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt2 = doc2.text_content(doc2.root);
+        assert!(txt2.contains("REJ:") && !txt2.contains("spawn"), "second fetch must reach network, got: {txt2}");
+    }
+
+    #[test]
+    fn fetch_continuation_injected_script_is_swept() {
+        // dx1 finding 3: a fetch continuation that appends a script must
+        // have that script swept before actions/final extraction.
+        let base = serve_local(0);
+        let mut doc = crate::dom::parse_html("<html><head></head><body><div id=\"t\">before</div></body></html>");
+        let code = "fetch('/api').then(()=>{ const s=document.createElement('script'); s.textContent=\"document.getElementById('t').textContent='SWEPT'\"; document.head.appendChild(s); });";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 5000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("SWEPT"), "injected script from fetch continuation must execute, got: {txt}");
+    }
+
+    #[test]
+    fn timer_runs_before_pending_fetch_settles() {
+        // dx1 ordering: a due timer must not be delayed behind a
+        // wait-for-all-fetches to the page deadline.
+        let base = serve_local(400);
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "globalThis.__o=[]; fetch('/api').then(()=>{__o.push('fetch'); document.getElementById('t').textContent=__o.join(',');}); setTimeout(()=>{__o.push('timer'); document.getElementById('t').textContent=__o.join(',');},0);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 5000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("timer,fetch"), "timer must run before slow fetch settles, got: {txt}");
+    }
+
+    #[test]
+    fn timer_runs_while_slow_fetch_pending_latched() {
+        // dx1 deterministic case: /fast completes and its continuation
+        // schedules a timer; /slow is held on a latch that ONLY the
+        // timer releases (via /signal). The slow handler records that
+        // it observed the signal before its failsafe expired, so a
+        // scheduler that merely outlives the window cannot pass.
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let latch = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal_seen = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).ok();
+        let latch2 = latch.clone();
+        let seen2 = signal_seen.clone();
+        std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let latch3 = latch2.clone();
+                        let seen3 = seen2.clone();
+                        std::thread::spawn(move || {
+                        s.set_nonblocking(false).ok();
+                        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.contains("/signal") {
+                            let (m, c) = &*latch3;
+                            *m.lock().unwrap() = true;
+                            c.notify_all();
+                        } else if req.contains("/slow") {
+                            let (m, c) = &*latch3;
+                            let mut g = m.lock().unwrap();
+                            let dl = Instant::now() + Duration::from_secs(3);
+                            while !*g && Instant::now() < dl {
+                                g = c.wait_timeout(g, Duration::from_millis(100)).unwrap().0;
+                            }
+                            if *g { seen3.store(true, AtomicOrdering::SeqCst); }
+                        }
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "globalThis.__o=[]; fetch('/fast').then(()=>{__o.push('fetch1'); setTimeout(()=>{__o.push('timer'); document.getElementById('t').textContent=__o.join(','); fetch('/signal');},0);}); fetch('/slow').then(()=>{__o.push('fetch2'); document.getElementById('t').textContent=__o.join(',');});";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let base = format!("http://127.0.0.1:{port}/");
+        let _out = execute(&mut doc, &scripts, &base, &RunOpts { timeout_ms: 8000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("fetch1,timer,fetch2"), "timer must run while /slow still pending, got: {txt}");
+        assert!(signal_seen.load(AtomicOrdering::SeqCst), "/slow must have been released by /signal, not its failsafe timeout");
+    }
+
+    #[test]
+    fn rearming_timer_count_bounded_while_fetch_pending() {
+        // dx2 (i): self-re-arming 0ms timer during a slow fetch must
+        // not busy-spin; callback count stays bounded by wait slices.
+        let base = serve_local(400);
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "let n=0; const tick=()=>{ n++; document.getElementById('t').textContent='n='+n; setTimeout(tick,0); }; setTimeout(tick,0); fetch('/api').then(()=>{});";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 8000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        let n: u64 = txt.trim().trim_start_matches("n=").parse().unwrap_or(0);
+        // Bounded by the round caps (pre-action 100 + pump 100 + final
+        // phase groups 100), not by fetch latency: once capped, timers
+        // stop while the scheduler keeps waiting on the fetch.
+        assert!(n > 0 && n < 350, "re-arming timer count must be bounded, got n={n} ({txt})");
+    }
+
+    #[test]
+    fn long_timer_runs_after_fast_fetch() {
+        // dx2 (iii): setTimeout(fn,1000) vs ~50ms fetch -> fetch first,
+        // then the timer runs (virtual jump when nothing is pending).
+        let base = serve_local(50);
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "globalThis.__o=[]; fetch('/api').then(()=>{__o.push('fetch'); document.getElementById('t').textContent=__o.join(',');}); setTimeout(()=>{__o.push('timer'); document.getElementById('t').textContent=__o.join(',');},1000);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let t0 = Instant::now();
+        let _out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 8000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("fetch,timer"), "fetch must settle before the 1000ms timer, got: {txt}");
+        assert!(t0.elapsed() < Duration::from_millis(900), "virtual jump must not wait real 1000ms, took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn virtual_jump_one_group_preserves_fetch_ordering() {
+        // dx1 gap 3: both timers future-due while idle; the earlier
+        // (500ms) starts a short fetch beside a later 1000ms timer.
+        // Order must be t1 -> fetch -> t2. The pre-fix batch jump
+        // extracted both timers and produced t1,t2,fetch.
+        let base = serve_local(50);
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "globalThis.__o=[]; setTimeout(()=>{__o.push('t1'); document.getElementById('t').textContent=__o.join(','); fetch('/api').then(()=>{__o.push('fetch'); document.getElementById('t').textContent=__o.join(',');});},500); setTimeout(()=>{__o.push('t2'); document.getElementById('t').textContent=__o.join(',');},1000);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let t0 = Instant::now();
+        let _out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 8000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("t1,fetch,t2"), "earlier timer -> fetch -> later timer expected, got: {txt}");
+        assert!(t0.elapsed() < Duration::from_millis(800), "virtual jump must not wait real delays, took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn rearming_timer_cap_does_not_end_pre_action_wait() {
+        // dx2 residual 1: timer round cap stops timers, not the wait.
+        // A click action that depends on a 3s fetch result must still
+        // dispatch after quiescence, past the ~2.5s cap point.
+        let base = serve_local(3000);
+        let mut doc = crate::dom::parse_html("<html><body><button id=\"t\">go</button><div id=\"o\">waiting</div></body></html>");
+        let code = "let n=0; const tick=()=>{ n++; setTimeout(tick,0); }; setTimeout(tick,0); document.getElementById('t').addEventListener('click', ()=>{ document.getElementById('o').textContent='saw:'+document.getElementById('t').textContent; }); fetch('/api').then(()=>{ document.getElementById('t').textContent='ready'; });";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 9000, allow_private: true, actions: vec![Action::Click("#t".to_string())], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("saw:ready"), "click handler must observe the fetch-settled state, got: {txt}");
+    }
+
+    #[test]
+    fn microtask_chain_cannot_starve_deadline() {
+        // dx1 gap 1: deadline checked between pending jobs; a huge
+        // chain of short microtasks must stop near the page deadline.
+        let base = serve_local(0);
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "let n=0; const step=()=>{ n++; if(n%1000===0){ document.getElementById('t').textContent='n='+n; } Promise.resolve().then(step); }; Promise.resolve().then(step);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let t0 = Instant::now();
+        let _out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 400, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("n="), "jobs must actually have run before the deadline stop, got: {txt}");
+        assert!(t0.elapsed() < Duration::from_millis(3000), "microtask chain must stop near deadline, took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn capped_timer_wait_accumulates_real_wait() {
+        // dx1: once timers are capped, an overdue timer must not pin
+        // the channel wait at zero (busy poll). Accumulated fetch wait
+        // must track the real latency at 25ms slices, not ~0.
+        let base = serve_local(1200);
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "let n=0; const tick=()=>{ n++; setTimeout(tick,0); }; setTimeout(tick,0); fetch('/api').then(()=>{ document.getElementById('t').textContent='ready'; });";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let t0 = Instant::now();
+        let out = execute(&mut doc, &scripts, &format!("{base}/"), &RunOpts { timeout_ms: 8000, allow_private: true, actions: vec![], auth: vec![] });
+        assert!(t0.elapsed() >= Duration::from_millis(1000), "must wait for the fetch, took {:?}", t0.elapsed());
+        assert!(out.fetch_wait_ms >= 600, "capped wait must accumulate real slices, got {}ms", out.fetch_wait_ms);
+    }
+
+    #[test]
+    fn truncation_closes_fetch_admission() {
+        // dx1: drive the truncation path with the page deadline far in
+        // the future. A perpetual tick admits a short fetch every
+        // final-phase round; at the round limit a fetch is still
+        // admitted-unsettled. Terminal settlement must run the
+        // rejection continuation AND admit zero follow-up workers.
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let api_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let follow_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).ok();
+        let api2 = api_hits.clone();
+        let follow2 = follow_hits.clone();
+        std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < end {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let a = api2.clone();
+                        let f = follow2.clone();
+                        std::thread::spawn(move || {
+                            s.set_nonblocking(false).ok();
+                            s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                            let mut buf = [0u8; 4096];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            if req.contains("/follow") { f.fetch_add(1, AtomicOrdering::SeqCst); } else { a.fetch_add(1, AtomicOrdering::SeqCst); }
+                            std::thread::sleep(Duration::from_millis(20));
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "const tick=()=>{ fetch('/api').then(()=>{}, ()=>{ document.getElementById('t').textContent='rejected'; fetch('/follow').then(()=>{ document.getElementById('t').textContent='followed'; }); }); setTimeout(tick,0); }; setTimeout(tick,0);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let base = format!("http://127.0.0.1:{port}/");
+        let t0 = Instant::now();
+        let out = execute(&mut doc, &scripts, &base, &RunOpts { timeout_ms: 9000, allow_private: true, actions: vec![], auth: vec![] });
+        let txt = doc.text_content(doc.root);
+        assert!(out.errors.iter().any(|e| e.contains("truncated")), "truncation path must have fired, errors: {:?}", out.errors);
+        assert!(txt.contains("rejected"), "rejection continuation must have run, got: {txt}");
+        assert!(!txt.contains("followed"), "follow-up fetch must not fulfill, got: {txt}");
+        assert_eq!(follow_hits.load(AtomicOrdering::SeqCst), 0, "zero follow-up workers after terminal settlement");
+        assert!(api_hits.load(AtomicOrdering::SeqCst) > 100, "tick fetches must have run during rounds, hits={}", api_hits.load(AtomicOrdering::SeqCst));
+        assert!(t0.elapsed() < Duration::from_millis(8000), "truncation well before the 9s deadline, took {:?}", t0.elapsed());
     }
 
     #[test]
