@@ -2,6 +2,7 @@
 //! SSRF guard lives here: private/loopback/link-local destinations are
 //! denied by default (JS page fetches and top-level URLs alike).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -177,72 +178,327 @@ fn glob_match(pat: &str, text: &str) -> bool {
 
 fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
     let timeout = Duration::from_millis(if opts.timeout_ms == 0 { 15_000 } else { opts.timeout_ms });
-    let mut req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n", u.path_query, hostport(u), if opts.user_agent.is_empty() { "Dixie/1.0 (Rust; agent browser)" } else { &opts.user_agent });
-    for (k, v) in &opts.headers { req.push_str(&format!("{k}: {v}\r\n")); }
-    req.push_str("\r\n");
+    let request = build_request(u, opts);
 
-    let raw: Vec<u8> = if u.scheme == "https" {
-        #[cfg(has_openssl)]
-        { tls_fetch(u, req.as_bytes(), timeout)? }
-        #[cfg(not(has_openssl))]
-        { return Err("https unavailable: OpenSSL not found at build time".into()); }
-    } else {
-        let mut stream = TcpStream::connect((u.host.as_str(), u.port)).map_err(|e| format!("connect {}:{}: {e}", u.host, u.port))?;
-        stream.set_read_timeout(Some(timeout)).ok();
-        stream.set_write_timeout(Some(timeout)).ok();
-        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-        buf
-    };
-    parse_response(raw)
+    // Reuse an idle connection for this origin when one is pooled. A stale
+    // keep-alive connection may fail before any response headers arrive; that
+    // is the one case we retry on a freshly opened connection.
+    if let Some(mut conn) = pool_take(u) {
+        conn.set_timeouts(timeout);
+        match send_and_read(&mut conn, &request) {
+            Ok((raw, clean)) => {
+                recycle(u, conn, &raw, clean);
+                return finalize(raw);
+            }
+            Err(err) if err.before_headers => { /* stale pooled connection: retry once, fresh */ }
+            Err(err) => return Err(err.message),
+        }
+    }
+
+    let mut conn = connect(u, timeout)?;
+    let (raw, clean) = send_and_read(&mut conn, &request).map_err(|e| e.message)?;
+    recycle(u, conn, &raw, clean);
+    finalize(raw)
 }
 
-fn parse_response(raw: Vec<u8>) -> Result<Response, String> {
-    let split = find_header_end(&raw).ok_or("malformed HTTP response (no header terminator)")?;
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+fn build_request(u: &Url, opts: &Options) -> Vec<u8> {
+    // No "Connection: close": HTTP/1.1 is keep-alive by default so the
+    // connection can go back to the pool after a framed response.
+    let mut req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip\r\n",
+        u.path_query,
+        hostport(u),
+        if opts.user_agent.is_empty() { "Dixie/1.0 (Rust; agent browser)" } else { &opts.user_agent }
+    );
+    for (k, v) in &opts.headers { req.push_str(&format!("{k}: {v}\r\n")); }
+    req.push_str("\r\n");
+    req.into_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Connection pool: one idle keep-alive connection per origin, per thread.
+// ---------------------------------------------------------------------------
+
+type Origin = (String, String, u16);
+
+thread_local! {
+    static POOL: RefCell<HashMap<Origin, Conn>> = RefCell::new(HashMap::new());
+}
+
+fn origin_of(u: &Url) -> Origin { (u.scheme.clone(), u.host.clone(), u.port) }
+
+fn pool_take(u: &Url) -> Option<Conn> {
+    POOL.with(|pool| pool.borrow_mut().remove(&origin_of(u)))
+}
+
+fn pool_put(u: &Url, conn: Conn) {
+    // One idle connection per origin; an older idle one is dropped.
+    POOL.with(|pool| { pool.borrow_mut().insert(origin_of(u), conn); });
+}
+
+fn recycle(u: &Url, conn: Conn, raw: &RawResponse, clean_boundary: bool) {
+    if clean_boundary && raw.permits_reuse() { pool_put(u, conn); }
+}
+
+enum Conn {
+    Http(TcpStream),
+    #[cfg(has_openssl)]
+    Tls(TlsConn),
+}
+
+impl Conn {
+    fn set_timeouts(&self, timeout: Duration) {
+        let stream: &TcpStream = match self {
+            Conn::Http(s) => s,
+            #[cfg(has_openssl)]
+            Conn::Tls(t) => &t.stream,
+        };
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Conn::Http(s) => s.write_all(bytes).map_err(|e| e.to_string()),
+            #[cfg(has_openssl)]
+            Conn::Tls(t) => t.write_all(bytes),
+        }
+    }
+}
+
+fn connect(u: &Url, timeout: Duration) -> Result<Conn, String> {
+    if u.scheme == "https" {
+        #[cfg(has_openssl)]
+        { TlsConn::connect(u, timeout).map(Conn::Tls) }
+        #[cfg(not(has_openssl))]
+        { let _ = timeout; Err("https unavailable: OpenSSL not found at build time".into()) }
+    } else {
+        let stream = TcpStream::connect((u.host.as_str(), u.port)).map_err(|e| format!("connect {}:{}: {e}", u.host, u.port))?;
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+        Ok(Conn::Http(stream))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 response framing
+// ---------------------------------------------------------------------------
+
+const MAX_HEADER_BYTES: usize = 1 << 20;
+const MAX_BODY_BYTES: usize = 512 << 20;
+
+struct RawResponse {
+    version: String,
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl RawResponse {
+    fn permits_reuse(&self) -> bool { response_allows_reuse(&self.version, self.status, &self.headers) }
+}
+
+/// Keep-alive decision: the response must be self-delimiting and not ask for
+/// the connection to be closed. HTTP/1.0 defaults to close.
+fn response_allows_reuse(version: &str, status: u16, headers: &HashMap<String, String>) -> bool {
+    let connection = headers.get("connection").map(|v| v.to_lowercase()).unwrap_or_default();
+    let tokens: Vec<&str> = connection.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+    if tokens.contains(&"close") { return false; }
+    let http11 = version.eq_ignore_ascii_case("HTTP/1.1");
+    if !http11 && !(version.eq_ignore_ascii_case("HTTP/1.0") && tokens.contains(&"keep-alive")) { return false; }
+    // These statuses never carry a body, so the connection is at a boundary.
+    if (100..200).contains(&status) || status == 204 || status == 304 { return true; }
+    let te = headers.get("transfer-encoding").map(|v| v.to_lowercase()).unwrap_or_default();
+    if te.split(',').any(|t| t.trim() == "chunked") { return true; }
+    headers.contains_key("content-length")
+}
+
+struct ExchangeError {
+    message: String,
+    /// True when nothing of the response had been read yet, so the request
+    /// can safely be retried on another connection.
+    before_headers: bool,
+}
+
+impl ExchangeError {
+    fn early(message: impl Into<String>) -> Self { Self { message: message.into(), before_headers: true } }
+    fn late(message: impl Into<String>) -> Self { Self { message: message.into(), before_headers: false } }
+}
+
+/// Send one request and read its framed response. The bool is true when the
+/// connection sits exactly on a message boundary and may be pooled.
+fn send_and_read(conn: &mut Conn, request: &[u8]) -> Result<(RawResponse, bool), ExchangeError> {
+    conn.write_all(request).map_err(|e| ExchangeError::early(format!("write request: {e}")))?;
+    read_response(conn)
+}
+
+fn read_response(conn: &mut Conn) -> Result<(RawResponse, bool), ExchangeError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) { break pos; }
+        if buf.len() > MAX_HEADER_BYTES { return Err(ExchangeError::early("HTTP response headers too large")); }
+        let n = conn.read_source(&mut chunk).map_err(|e| ExchangeError::early(format!("read response: {e}")))?;
+        if n == 0 {
+            let msg = if buf.is_empty() { "connection closed before response" } else { "malformed HTTP response (no header terminator)" };
+            return Err(ExchangeError::early(msg));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let pending: Vec<u8> = buf[header_end + 4..].to_vec();
+    let (version, status, headers) = parse_head(&head);
+    let mut reader = BodyReader::new(conn, pending);
+    let body = read_body(&mut reader, status, &headers).map_err(|e| ExchangeError::late(format!("read response body: {e}")))?;
+    let clean = reader.at_clean_boundary();
+    Ok((RawResponse { version, status, headers, body }, clean))
+}
+
+fn parse_head(head: &str) -> (String, u16, HashMap<String, String>) {
+    let mut version = String::new();
     let mut status = 0u16;
     let mut headers: HashMap<String, String> = HashMap::new();
     for (i, line) in head.lines().enumerate() {
         if i == 0 {
-            status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let mut parts = line.split_whitespace();
+            version = parts.next().unwrap_or("").to_string();
+            status = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         } else if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
-    let mut body = raw[split + 4..].to_vec();
-    // transfer-encoding wraps content-encoding: de-chunk first, then gunzip.
-    if headers.get("transfer-encoding").map(|v| v.to_lowercase()).as_deref() == Some("chunked") {
-        body = decode_chunked(&body);
-    }
-    if headers.get("content-encoding").map(|v| v.to_lowercase()).as_deref() == Some("gzip") {
-        #[cfg(has_zlib)]
-        { body = gunzip(&body)?; }
-        #[cfg(not(has_zlib))]
-        { return Err("gzip body but zlib not found at build time".into()); }
-    }
-    Ok(Response { status, headers, body, final_url: String::new() })
+    (version, status, headers)
 }
 
 fn find_header_end(b: &[u8]) -> Option<usize> {
     b.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn decode_chunked(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let line_end = match b[i..].windows(2).position(|w| w == b"\r\n") { Some(p) => i + p, None => break };
-        let size_owned = String::from_utf8_lossy(&b[i..line_end]).into_owned();
-        let size_str = size_owned.trim().split(';').next().unwrap_or("");
-        let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
-        i = line_end + 2;
-        if size == 0 { break; }
-        let take = size.min(b.len() - i);
-        out.extend_from_slice(&b[i..i + take]);
-        i += take + 2; // data + CRLF
+/// Byte source for framed reads: a pooled connection or, in tests, a cursor.
+trait ReadSource {
+    fn read_source(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+}
+
+impl ReadSource for Conn {
+    fn read_source(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        match self {
+            Conn::Http(s) => s.read(buf).map_err(|e| e.to_string()),
+            #[cfg(has_openssl)]
+            Conn::Tls(t) => t.read(buf),
+        }
     }
-    out
+}
+
+/// Buffered reader that never reads past the end of the current message.
+struct BodyReader<'a, S: ReadSource> {
+    source: &'a mut S,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a, S: ReadSource> BodyReader<'a, S> {
+    fn new(source: &'a mut S, pending: Vec<u8>) -> Self { Self { source, buf: pending, pos: 0 } }
+
+    /// Discard consumed bytes, then pull more from the source.
+    fn fill(&mut self) -> Result<bool, String> {
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let mut chunk = [0u8; 16 * 1024];
+        let n = self.source.read_source(&mut chunk)?;
+        if n == 0 { return Ok(false); }
+        self.buf.extend_from_slice(&chunk[..n]);
+        Ok(true)
+    }
+
+    fn read_line(&mut self) -> Result<Vec<u8>, String> {
+        loop {
+            if let Some(i) = self.buf[self.pos..].windows(2).position(|w| w == b"\r\n") {
+                let line = self.buf[self.pos..self.pos + i].to_vec();
+                self.pos += i + 2;
+                return Ok(line);
+            }
+            if self.buf.len() - self.pos > MAX_HEADER_BYTES { return Err("chunk framing line too long".into()); }
+            if !self.fill()? { return Err("unexpected EOF while reading chunk framing".into()); }
+        }
+    }
+
+    fn read_exact_n(&mut self, mut n: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        while n > 0 {
+            if self.pos >= self.buf.len() && !self.fill()? { return Err("unexpected EOF while reading body".into()); }
+            let take = (self.buf.len() - self.pos).min(n);
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            n -= take;
+        }
+        Ok(())
+    }
+
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        loop {
+            if self.pos < self.buf.len() {
+                out.extend_from_slice(&self.buf[self.pos..]);
+                self.pos = self.buf.len();
+            }
+            if !self.fill()? { return Ok(()); }
+        }
+    }
+
+    /// True when no unread bytes remain buffered: safe to pool the connection.
+    fn at_clean_boundary(&self) -> bool { self.pos >= self.buf.len() }
+}
+
+fn read_body<S: ReadSource>(reader: &mut BodyReader<'_, S>, status: u16, headers: &HashMap<String, String>) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    if (100..200).contains(&status) || status == 204 || status == 304 { return Ok(body); }
+    let te = headers.get("transfer-encoding").map(|v| v.to_lowercase()).unwrap_or_default();
+    if te.split(',').any(|t| t.trim() == "chunked") {
+        read_chunked(reader, &mut body)?;
+        return Ok(body);
+    }
+    if let Some(len) = headers.get("content-length") {
+        let n: usize = len.trim().parse().map_err(|_| format!("invalid content-length: {len}"))?;
+        if n > MAX_BODY_BYTES { return Err(format!("body too large: {n} bytes")); }
+        reader.read_exact_n(n, &mut body)?;
+        return Ok(body);
+    }
+    // No framing: the body runs to end of stream, so this connection cannot be reused.
+    reader.read_to_end(&mut body)?;
+    if body.len() > MAX_BODY_BYTES { return Err("body too large".into()); }
+    Ok(body)
+}
+
+fn read_chunked<S: ReadSource>(reader: &mut BodyReader<'_, S>, out: &mut Vec<u8>) -> Result<(), String> {
+    loop {
+        let line = String::from_utf8_lossy(&reader.read_line()?).into_owned();
+        let size_str = line.trim().split(';').next().unwrap_or("").trim().to_string();
+        let size = usize::from_str_radix(&size_str, 16).map_err(|_| format!("invalid chunk size: {line}"))?;
+        if size == 0 {
+            // Trailer section ends with an empty line.
+            loop {
+                if reader.read_line()?.is_empty() { break; }
+            }
+            return Ok(());
+        }
+        if out.len() + size > MAX_BODY_BYTES { return Err("body too large".into()); }
+        reader.read_exact_n(size, out)?;
+        let mut crlf = Vec::new();
+        reader.read_exact_n(2, &mut crlf)?;
+        if crlf != b"\r\n" { return Err("malformed chunk terminator".into()); }
+    }
+}
+
+fn finalize(raw: RawResponse) -> Result<Response, String> {
+    let RawResponse { status, headers, body, .. } = raw;
+    let mut body = body;
+    if headers.get("content-encoding").map(|v| v.to_lowercase()).as_deref() == Some("gzip") {
+        #[cfg(has_zlib)]
+        { body = gunzip(&body)?; }
+        #[cfg(not(has_zlib))]
+        { let _ = &body; return Err("gzip body but zlib not found at build time".into()); }
+    }
+    Ok(Response { status, headers, body, final_url: String::new() })
 }
 
 #[cfg(has_zlib)]
@@ -296,87 +552,131 @@ fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// TLS: OpenSSL FFI. One SSL object per pooled connection; the handshake,
+// SNI and certificate verification happen only on a fresh connect.
+// ---------------------------------------------------------------------------
+
 #[cfg(has_openssl)]
-fn tls_fetch(u: &Url, request: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-    use std::ffi::{c_char, c_int, c_long, c_void, CString};
-    use std::os::unix::io::AsRawFd;
-    #[link(name = "ssl")]
-    #[link(name = "crypto")]
-    extern "C" {
-        fn TLS_client_method() -> *const c_void;
-        fn SSL_CTX_new(method: *const c_void) -> *mut c_void;
-        fn SSL_CTX_set_default_verify_paths(ctx: *mut c_void) -> c_int;
-        fn SSL_CTX_set_verify(ctx: *mut c_void, mode: c_int, cb: *const c_void);
-        fn SSL_new(ctx: *mut c_void) -> *mut c_void;
-        fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
-        fn SSL_ctrl(ssl: *mut c_void, cmd: c_int, larg: c_long, par: *mut c_void) -> c_long;
-        fn SSL_set1_host(ssl: *mut c_void, name: *const c_char) -> c_int;
-        fn SSL_connect(ssl: *mut c_void) -> c_int;
-        fn SSL_write(ssl: *mut c_void, buf: *const c_void, num: c_int) -> c_int;
-        fn SSL_read(ssl: *mut c_void, buf: *mut c_void, num: c_int) -> c_int;
-        fn SSL_get_verify_result(ssl: *mut c_void) -> c_long;
-        fn SSL_shutdown(ssl: *mut c_void) -> c_int;
-        fn SSL_free(ssl: *mut c_void);
-        fn SSL_CTX_free(ctx: *mut c_void);
-        fn ERR_error_string_n(e: usize, buf: *mut c_char, len: usize);
-        fn ERR_get_error() -> usize;
+use std::ffi::{c_char, c_int, c_long, c_void, CString};
+#[cfg(has_openssl)]
+use std::os::unix::io::AsRawFd;
+
+#[cfg(has_openssl)]
+#[link(name = "ssl")]
+#[link(name = "crypto")]
+extern "C" {
+    fn TLS_client_method() -> *const c_void;
+    fn SSL_CTX_new(method: *const c_void) -> *mut c_void;
+    fn SSL_CTX_set_default_verify_paths(ctx: *mut c_void) -> c_int;
+    fn SSL_CTX_set_verify(ctx: *mut c_void, mode: c_int, cb: *const c_void);
+    fn SSL_new(ctx: *mut c_void) -> *mut c_void;
+    fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
+    fn SSL_ctrl(ssl: *mut c_void, cmd: c_int, larg: c_long, par: *mut c_void) -> c_long;
+    fn SSL_set1_host(ssl: *mut c_void, name: *const c_char) -> c_int;
+    fn SSL_connect(ssl: *mut c_void) -> c_int;
+    fn SSL_write(ssl: *mut c_void, buf: *const c_void, num: c_int) -> c_int;
+    fn SSL_read(ssl: *mut c_void, buf: *mut c_void, num: c_int) -> c_int;
+    fn SSL_get_verify_result(ssl: *mut c_void) -> c_long;
+    fn SSL_free(ssl: *mut c_void);
+    fn SSL_CTX_free(ctx: *mut c_void);
+    fn ERR_error_string_n(e: usize, buf: *mut c_char, len: usize);
+    fn ERR_get_error() -> usize;
+}
+
+#[cfg(has_openssl)]
+unsafe fn tls_err_str(ctx_err: &str) -> String {
+    let e = ERR_get_error();
+    if e == 0 { return ctx_err.to_string(); }
+    let mut buf = vec![0u8; 256];
+    ERR_error_string_n(e, buf.as_mut_ptr() as *mut c_char, buf.len());
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    format!("{ctx_err}: {}", String::from_utf8_lossy(&buf[..end]))
+}
+
+#[cfg(has_openssl)]
+struct TlsConn {
+    ssl: *mut c_void,
+    ctx: *mut c_void,
+    stream: TcpStream,
+}
+
+#[cfg(has_openssl)]
+impl TlsConn {
+    fn connect(u: &Url, timeout: Duration) -> Result<Self, String> {
+        unsafe {
+            let stream = TcpStream::connect((u.host.as_str(), u.port)).map_err(|e| format!("connect {}:{}: {e}", u.host, u.port))?;
+            stream.set_read_timeout(Some(timeout)).ok();
+            stream.set_write_timeout(Some(timeout)).ok();
+            let ctx = SSL_CTX_new(TLS_client_method());
+            if ctx.is_null() { return Err(tls_err_str("SSL_CTX_new failed")); }
+            SSL_CTX_set_default_verify_paths(ctx);
+            SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
+            let ssl = SSL_new(ctx);
+            if ssl.is_null() { SSL_CTX_free(ctx); return Err(tls_err_str("SSL_new failed")); }
+            let host_c = CString::new(u.host.trim_matches(|c| c == '[' || c == ']').as_bytes()).unwrap_or_else(|_| CString::new("").unwrap());
+            SSL_ctrl(ssl, 55, 0, host_c.as_ptr() as *mut c_void); // SSL_CTRL_SET_TLSEXT_HOSTNAME
+            SSL_set1_host(ssl, host_c.as_ptr());
+            SSL_set_fd(ssl, stream.as_raw_fd());
+            if SSL_connect(ssl) != 1 {
+                let m = tls_err_str("TLS handshake failed");
+                SSL_free(ssl); SSL_CTX_free(ctx);
+                return Err(m);
+            }
+            let verify = SSL_get_verify_result(ssl);
+            if verify != 0 {
+                SSL_free(ssl); SSL_CTX_free(ctx);
+                return Err(format!("TLS certificate verification failed (code {verify})"));
+            }
+            Ok(Self { ssl, ctx, stream })
+        }
     }
-    unsafe {
-        let err_str = |ctx_err: &str| -> String {
-            let e = ERR_get_error();
-            if e == 0 { return ctx_err.to_string(); }
-            let mut buf = vec![0u8; 256];
-            ERR_error_string_n(e, buf.as_mut_ptr() as *mut c_char, buf.len());
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            format!("{ctx_err}: {}", String::from_utf8_lossy(&buf[..end]))
-        };
-        let stream = TcpStream::connect((u.host.as_str(), u.port)).map_err(|e| format!("connect {}:{}: {e}", u.host, u.port))?;
-        stream.set_read_timeout(Some(timeout)).ok();
-        stream.set_write_timeout(Some(timeout)).ok();
-        let ctx = SSL_CTX_new(TLS_client_method());
-        if ctx.is_null() { return Err(err_str("SSL_CTX_new failed")); }
-        SSL_CTX_set_default_verify_paths(ctx);
-        SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
-        let ssl = SSL_new(ctx);
-        if ssl.is_null() { SSL_CTX_free(ctx); return Err(err_str("SSL_new failed")); }
-        let host_c = CString::new(u.host.trim_matches(|c| c == '[' || c == ']').as_bytes()).unwrap_or_else(|_| CString::new("").unwrap());
-        SSL_ctrl(ssl, 55, 0, host_c.as_ptr() as *mut c_void); // SSL_CTRL_SET_TLSEXT_HOSTNAME
-        SSL_set1_host(ssl, host_c.as_ptr());
-        SSL_set_fd(ssl, stream.as_raw_fd());
-        let r = SSL_connect(ssl);
-        if r != 1 {
-            let m = err_str("TLS handshake failed");
-            SSL_free(ssl); SSL_CTX_free(ctx);
-            return Err(m);
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        unsafe {
+            let mut off = 0;
+            while off < bytes.len() {
+                let n = SSL_write(self.ssl, bytes[off..].as_ptr() as *const c_void, (bytes.len() - off) as c_int);
+                if n <= 0 { return Err(tls_err_str("TLS write failed")); }
+                off += n as usize;
+            }
+            Ok(())
         }
-        let verify = SSL_get_verify_result(ssl);
-        if verify != 0 {
-            SSL_free(ssl); SSL_CTX_free(ctx);
-            return Err(format!("TLS certificate verification failed (code {verify})"));
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        unsafe {
+            let n = SSL_read(self.ssl, buf.as_mut_ptr() as *mut c_void, buf.len() as c_int);
+            Ok(if n <= 0 { 0 } else { n as usize })
         }
-        let mut off = 0;
-        while off < request.len() {
-            let n = SSL_write(ssl, request[off..].as_ptr() as *const c_void, (request.len() - off) as c_int);
-            if n <= 0 { let m = err_str("TLS write failed"); SSL_free(ssl); SSL_CTX_free(ctx); return Err(m); }
-            off += n as usize;
+    }
+}
+
+#[cfg(has_openssl)]
+impl Drop for TlsConn {
+    fn drop(&mut self) {
+        unsafe {
+            SSL_free(self.ssl);
+            SSL_CTX_free(self.ctx);
         }
-        let mut buf = Vec::new();
-        let mut chunk = vec![0u8; 32 * 1024];
-        loop {
-            let n = SSL_read(ssl, chunk.as_mut_ptr() as *mut c_void, chunk.len() as c_int);
-            if n <= 0 { break; }
-            buf.extend_from_slice(&chunk[..n as usize]);
-        }
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-        Ok(buf)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    impl ReadSource for Cursor<Vec<u8>> {
+        fn read_source(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+            self.read(buf).map_err(|e| e.to_string())
+        }
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_lowercase(), v.to_string())).collect()
+    }
+
     #[test]
     fn resolve_and_private() {
         assert_eq!(resolve("https://a.com/x/y/page", "../z"), "https://a.com/x/z");
@@ -386,5 +686,130 @@ mod tests {
         assert!(is_private_host("localhost"));
         assert!(!is_private_host("example.com"));
         assert!(!is_private_host("8.8.8.8"));
+    }
+
+    #[test]
+    fn keep_alive_decisions() {
+        assert!(response_allows_reuse("HTTP/1.1", 200, &headers(&[("content-length", "5")])));
+        assert!(response_allows_reuse("HTTP/1.1", 200, &headers(&[("transfer-encoding", "chunked")])));
+        assert!(response_allows_reuse("HTTP/1.1", 204, &headers(&[])));
+        assert!(response_allows_reuse("HTTP/1.1", 304, &headers(&[])));
+        // Close-delimited body: no framing, cannot reuse.
+        assert!(!response_allows_reuse("HTTP/1.1", 200, &headers(&[])));
+        // Server asked to close.
+        assert!(!response_allows_reuse("HTTP/1.1", 200, &headers(&[("content-length", "5"), ("connection", "close")])));
+        // HTTP/1.0 defaults to close unless keep-alive is explicit.
+        assert!(!response_allows_reuse("HTTP/1.0", 200, &headers(&[("content-length", "5")])));
+        assert!(response_allows_reuse("HTTP/1.0", 200, &headers(&[("content-length", "5"), ("connection", "keep-alive")])));
+        assert!(!response_allows_reuse("HTTP/1.0", 200, &headers(&[("content-length", "5"), ("connection", "close, keep-alive")])));
+        // Non-chunked transfer-encoding is not self-delimiting.
+        assert!(!response_allows_reuse("HTTP/1.1", 200, &headers(&[("transfer-encoding", "gzip")])));
+    }
+
+    #[test]
+    fn head_parsing_and_header_end() {
+        let raw = b"HTTP/1.1 301 Moved\r\nLocation: /next\r\nX-A: 1\r\n\r\nbody";
+        let end = find_header_end(raw).unwrap();
+        let (version, status, headers) = parse_head(&String::from_utf8_lossy(&raw[..end]));
+        assert_eq!(version, "HTTP/1.1");
+        assert_eq!(status, 301);
+        assert_eq!(headers.get("location").map(String::as_str), Some("/next"));
+        assert_eq!(headers.get("x-a").map(String::as_str), Some("1"));
+        assert!(find_header_end(b"no terminator here").is_none());
+    }
+
+    #[test]
+    fn content_length_framing_with_pending_bytes() {
+        let mut src = Cursor::new(b"world, next response".to_vec());
+        let mut reader = BodyReader::new(&mut src, b"hello ".to_vec());
+        let mut body = Vec::new();
+        reader.read_exact_n(11, &mut body).unwrap();
+        assert_eq!(body, b"hello world");
+        // Extra bytes are still buffered: the connection is not pool-safe.
+        assert!(!reader.at_clean_boundary());
+    }
+
+    #[test]
+    fn content_length_short_body_is_an_error() {
+        let mut src = Cursor::new(b"abc".to_vec());
+        let mut reader = BodyReader::new(&mut src, Vec::new());
+        let mut body = Vec::new();
+        assert!(reader.read_exact_n(10, &mut body).is_err());
+    }
+
+    #[test]
+    fn chunked_framing() {
+        let mut src = Cursor::new(b"4\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n".to_vec());
+        let mut reader = BodyReader::new(&mut src, Vec::new());
+        let mut body = Vec::new();
+        read_chunked(&mut reader, &mut body).unwrap();
+        assert_eq!(body, b"wikipedia");
+        assert!(reader.at_clean_boundary());
+    }
+
+    #[test]
+    fn chunked_with_extension_and_trailer() {
+        let mut src = Cursor::new(b"3;foo=bar\r\nabc\r\n0\r\nX-Trailer: v\r\n\r\n".to_vec());
+        let mut reader = BodyReader::new(&mut src, Vec::new());
+        let mut body = Vec::new();
+        read_chunked(&mut reader, &mut body).unwrap();
+        assert_eq!(body, b"abc");
+        assert!(reader.at_clean_boundary());
+    }
+
+    #[test]
+    fn chunked_across_read_boundaries() {
+        // A source that hands out one byte at a time exercises the buffered
+        // framing logic (partial size lines, partial payloads).
+        struct Drip(Vec<u8>, usize);
+        impl ReadSource for Drip {
+            fn read_source(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+                if self.1 >= self.0.len() { return Ok(0); }
+                buf[0] = self.0[self.1];
+                self.1 += 1;
+                Ok(1)
+            }
+        }
+        let mut src = Drip(b"a\r\n0123456789\r\n0\r\n\r\n".to_vec(), 0);
+        let mut reader = BodyReader::new(&mut src, Vec::new());
+        let mut body = Vec::new();
+        read_chunked(&mut reader, &mut body).unwrap();
+        assert_eq!(body, b"0123456789");
+        assert!(reader.at_clean_boundary());
+    }
+
+    #[test]
+    fn read_to_end_framing() {
+        let mut src = Cursor::new(b"until close".to_vec());
+        let mut reader = BodyReader::new(&mut src, b"read ".to_vec());
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"read until close");
+        assert!(reader.at_clean_boundary());
+    }
+
+    #[test]
+    fn body_rules_by_status_and_headers() {
+        let mut src = Cursor::new(Vec::<u8>::new());
+        let mut reader = BodyReader::new(&mut src, b"ignored".to_vec());
+        let body = read_body(&mut reader, 304, &headers(&[("content-length", "7")])).unwrap();
+        assert!(body.is_empty());
+
+        let mut src = Cursor::new(b"abc".to_vec());
+        let mut reader = BodyReader::new(&mut src, Vec::new());
+        let body = read_body(&mut reader, 200, &headers(&[("content-length", "3")])).unwrap();
+        assert_eq!(body, b"abc");
+
+        let mut src = Cursor::new(b"cdef\r\n0\r\n\r\n".to_vec());
+        let mut reader = BodyReader::new(&mut src, b"6\r\nab".to_vec());
+        let body = read_body(&mut reader, 200, &headers(&[("transfer-encoding", "chunked")])).unwrap();
+        assert_eq!(body, b"abcdef");
+    }
+
+    #[test]
+    fn response_header_lookup() {
+        let resp = Response { status: 200, headers: headers(&[("content-type", "text/html")]), body: b"hi".to_vec(), final_url: String::new() };
+        assert_eq!(resp.header("Content-Type"), Some("text/html"));
+        assert_eq!(resp.text_lossy(), "hi");
     }
 }
