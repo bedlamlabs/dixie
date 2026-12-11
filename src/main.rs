@@ -351,6 +351,7 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         }
         let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
         let external: Vec<usize> = jobs.iter().enumerate().filter_map(|(i, j)| matches!(j, ScriptJob::External { .. }).then_some(i)).collect();
+        let t_scripts = Instant::now();
         let mut fetched = parallel_map(&external, |&i| {
             let ScriptJob::External { url, .. } = &jobs[i] else { unreachable!("external index") };
             let t = Instant::now();
@@ -358,6 +359,8 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
             (i, result, t.elapsed().as_millis() as u64)
         });
         fetched.sort_by_key(|(i, _, _)| *i); // explicit: results back in document order
+        let phase_timing = std::env::var_os("DIXIE_TIMING").is_some();
+        if phase_timing { eprintln!("[timing] script_fetch={}ms ({} external)", t_scripts.elapsed().as_millis(), external.len()); }
         let mut fetched = fetched.into_iter();
         let mut scripts: Vec<(String, String)> = Vec::new();
         let mut inline_idx = 0usize;
@@ -390,12 +393,16 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
             .filter_map(|(code, label)| label.strip_prefix("module:").map(|u| (u.to_string(), code.clone())))
             .collect();
         if !module_entries.is_empty() {
+            let t_pre = Instant::now();
             let prefetched = prefetch_modules(&module_entries, o, &mut net_log);
+            if phase_timing { eprintln!("[timing] module_prefetch={}ms ({} entries, {} modules)", t_pre.elapsed().as_millis(), module_entries.len(), prefetched.len()); }
             if !prefetched.is_empty() { js::prime_module_cache(prefetched); }
         }
         if !scripts.is_empty() || !actions.is_empty() {
             let jopts = js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions };
+            let t_exec = Instant::now();
             let outcome = js::execute(&mut doc, &scripts, &final_url, &jopts);
+            if phase_timing { eprintln!("[timing] js_execute={}ms ({} scripts)", t_exec.elapsed().as_millis(), scripts.len()); }
             console = outcome.console;
             executed = outcome.executed;
             failed = outcome.failed;

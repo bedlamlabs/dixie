@@ -216,28 +216,64 @@ fn build_request(u: &Url, opts: &Options) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Connection pool: one idle keep-alive connection per origin, per thread.
+// Connection pool: idle keep-alive connections per origin, shared across
+// all threads. (Was thread-local: script fetches on spawned workers could
+// not see the HTML connection pooled on the main thread, so every
+// subresource paid a fresh DNS+TCP+TLS handshake.) A checked-out
+// connection is owned by exactly one thread at a time; the pool mutex
+// only guards checkout/checkin, never concurrent use of a connection.
 // ---------------------------------------------------------------------------
 
 type Origin = (String, String, u16);
 
-thread_local! {
-    static POOL: RefCell<HashMap<Origin, Conn>> = RefCell::new(HashMap::new());
-}
+const MAX_IDLE_PER_ORIGIN: usize = 6;
+
+static POOL: std::sync::LazyLock<std::sync::Mutex<HashMap<Origin, Vec<Conn>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 fn origin_of(u: &Url) -> Origin { (u.scheme.clone(), u.host.clone(), u.port) }
 
 fn pool_take(u: &Url) -> Option<Conn> {
-    POOL.with(|pool| pool.borrow_mut().remove(&origin_of(u)))
+    let mut pool = POOL.lock().ok()?;
+    pool.get_mut(&origin_of(u))?.pop()
 }
 
 fn pool_put(u: &Url, conn: Conn) {
-    // One idle connection per origin; an older idle one is dropped.
-    POOL.with(|pool| { pool.borrow_mut().insert(origin_of(u), conn); });
+    if let Ok(mut pool) = POOL.lock() {
+        let idle = pool.entry(origin_of(u)).or_default();
+        if idle.len() < MAX_IDLE_PER_ORIGIN { idle.push(conn); }
+    }
 }
 
 fn recycle(u: &Url, conn: Conn, raw: &RawResponse, clean_boundary: bool) {
-    if clean_boundary && raw.permits_reuse() { pool_put(u, conn); }
+    if clean_boundary && raw.permits_reuse() {
+        capture_session(u, &conn);
+        pool_put(u, conn);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DNS cache: resolve each host:port once (60s TTL), share across connects.
+// ---------------------------------------------------------------------------
+
+static DNS_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (Vec<std::net::SocketAddr>, std::time::Instant)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn resolve_cached(host: &str, port: u16) -> Vec<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+    let key = format!("{host}:{port}");
+    if let Ok(cache) = DNS_CACHE.lock() {
+        if let Some((addrs, at)) = cache.get(&key) {
+            if at.elapsed() < Duration::from_secs(60) { return addrs.clone(); }
+        }
+    }
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().map(|i| i.collect()).unwrap_or_default();
+    if !addrs.is_empty() {
+        if let Ok(mut cache) = DNS_CACHE.lock() {
+            cache.insert(key, (addrs.clone(), std::time::Instant::now()));
+        }
+    }
+    addrs
 }
 
 enum Conn {
@@ -273,7 +309,19 @@ fn connect(u: &Url, timeout: Duration) -> Result<Conn, String> {
         #[cfg(not(has_openssl))]
         { let _ = timeout; Err("https unavailable: OpenSSL not found at build time".into()) }
     } else {
-        let stream = TcpStream::connect((u.host.as_str(), u.port)).map_err(|e| format!("connect {}:{}: {e}", u.host, u.port))?;
+        let mut last_err: Option<std::io::Error> = None;
+        let mut stream_opt: Option<TcpStream> = None;
+        for a in resolve_cached(&u.host, u.port) {
+            match TcpStream::connect(a) {
+                Ok(s) => { stream_opt = Some(s); break; }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let stream = match stream_opt {
+            Some(s) => s,
+            None => return Err(format!("connect {}:{}: {}", u.host, u.port, last_err.map(|e| e.to_string()).unwrap_or_else(|| "no addresses".into()))),
+        };
+        stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
         Ok(Conn::Http(stream))
@@ -580,9 +628,61 @@ extern "C" {
     fn SSL_get_verify_result(ssl: *mut c_void) -> c_long;
     fn SSL_free(ssl: *mut c_void);
     fn SSL_CTX_free(ctx: *mut c_void);
+    fn SSL_get1_session(ssl: *mut c_void) -> *mut c_void;
+    fn SSL_set_session(ssl: *mut c_void, session: *mut c_void) -> c_int;
+    fn SSL_SESSION_free(session: *mut c_void);
     fn ERR_error_string_n(e: usize, buf: *mut c_char, len: usize);
     fn ERR_get_error() -> usize;
 }
+
+/// One process-wide SSL_CTX: verify-paths loading happens once instead of
+/// per connection. SSL_CTX is thread-safe for SSL_new use. Never freed
+/// (process-lifetime object; the CLI is short-lived).
+#[cfg(has_openssl)]
+fn shared_ctx() -> *mut c_void {
+    static CTX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
+        let ctx = SSL_CTX_new(TLS_client_method());
+        if !ctx.is_null() {
+            SSL_CTX_set_default_verify_paths(ctx);
+            SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
+        }
+        ctx as usize
+    });
+    *CTX as *mut c_void
+}
+
+/// TLS session cache per (host, port) for resumption on fresh connections.
+/// Captured at recycle time (after the exchange, when TLS 1.3 tickets have
+/// been processed) as well as opportunistically after handshake.
+#[cfg(has_openssl)]
+static SESSIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, u16), usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(has_openssl)]
+fn session_take(host: &str, port: u16) -> *mut c_void {
+    SESSIONS.lock().ok().and_then(|m| m.get(&(host.to_string(), port)).copied()).unwrap_or(0) as *mut c_void
+}
+
+#[cfg(has_openssl)]
+fn capture_session(u: &Url, conn: &Conn) {
+    if let Conn::Tls(t) = conn {
+        unsafe {
+            let s = SSL_get1_session(t.ssl);
+            if !s.is_null() {
+                if let Ok(mut m) = SESSIONS.lock() {
+                    if let Some(old) = m.insert((u.host.clone(), u.port), s as usize) {
+                        SSL_SESSION_free(old as *mut c_void);
+                    }
+                } else {
+                    SSL_SESSION_free(s);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(has_openssl))]
+fn capture_session(_u: &Url, _conn: &Conn) {}
 
 #[cfg(has_openssl)]
 unsafe fn tls_err_str(ctx_err: &str) -> String {
@@ -597,38 +697,68 @@ unsafe fn tls_err_str(ctx_err: &str) -> String {
 #[cfg(has_openssl)]
 struct TlsConn {
     ssl: *mut c_void,
-    ctx: *mut c_void,
     stream: TcpStream,
 }
+
+/// The global pool moves connections between threads, but a connection is
+/// only ever *used* by the thread that checked it out (exclusive
+/// ownership transfer under the pool lock). OpenSSL objects must not be
+/// used concurrently from multiple threads; sequential handoff is safe.
+#[cfg(has_openssl)]
+unsafe impl Send for TlsConn {}
 
 #[cfg(has_openssl)]
 impl TlsConn {
     fn connect(u: &Url, timeout: Duration) -> Result<Self, String> {
         unsafe {
-            let stream = TcpStream::connect((u.host.as_str(), u.port)).map_err(|e| format!("connect {}:{}: {e}", u.host, u.port))?;
+            // DIXIE_NET_TIMING=1: per-phase connect breakdown (diagnostics).
+            let timing = std::env::var_os("DIXIE_NET_TIMING").is_some();
+            let t0 = std::time::Instant::now();
+            let addrs: Vec<std::net::SocketAddr> = resolve_cached(&u.host, u.port);
+            let t_resolve = t0.elapsed().as_millis();
+            // Sequential tries (same policy std used), but now we can time them.
+            let mut last_err: Option<std::io::Error> = None;
+            let mut stream_opt: Option<TcpStream> = None;
+            for a in &addrs {
+                match TcpStream::connect(a) {
+                    Ok(s) => { stream_opt = Some(s); break; }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let stream = match stream_opt {
+                Some(s) => s,
+                None => return Err(format!("connect {}:{}: {}", u.host, u.port, last_err.map(|e| e.to_string()).unwrap_or_else(|| "no addresses".into()))),
+            };
+            let t_tcp = t0.elapsed().as_millis();
+            stream.set_nodelay(true).ok();
             stream.set_read_timeout(Some(timeout)).ok();
             stream.set_write_timeout(Some(timeout)).ok();
-            let ctx = SSL_CTX_new(TLS_client_method());
-            if ctx.is_null() { return Err(tls_err_str("SSL_CTX_new failed")); }
-            SSL_CTX_set_default_verify_paths(ctx);
-            SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
+            let ctx = shared_ctx();
+            if ctx.is_null() { return Err("SSL_CTX_new failed".to_string()); }
+            let t_ctx = t0.elapsed().as_millis();
             let ssl = SSL_new(ctx);
-            if ssl.is_null() { SSL_CTX_free(ctx); return Err(tls_err_str("SSL_new failed")); }
+            if ssl.is_null() { return Err(tls_err_str("SSL_new failed")); }
             let host_c = CString::new(u.host.trim_matches(|c| c == '[' || c == ']').as_bytes()).unwrap_or_else(|_| CString::new("").unwrap());
             SSL_ctrl(ssl, 55, 0, host_c.as_ptr() as *mut c_void); // SSL_CTRL_SET_TLSEXT_HOSTNAME
             SSL_set1_host(ssl, host_c.as_ptr());
+            // Resumption: offer the cached session for this host, if any.
+            let sess = session_take(&u.host, u.port);
+            if !sess.is_null() { SSL_set_session(ssl, sess); }
             SSL_set_fd(ssl, stream.as_raw_fd());
             if SSL_connect(ssl) != 1 {
                 let m = tls_err_str("TLS handshake failed");
-                SSL_free(ssl); SSL_CTX_free(ctx);
+                SSL_free(ssl);
                 return Err(m);
+            }
+            if timing {
+                eprintln!("[net-timing] {} addrs={} resolve={}ms tcp={}ms ctx={}ms handshake={}ms verify={}", u.host, addrs.len(), t_resolve, t_tcp, t_ctx, t0.elapsed().as_millis(), SSL_get_verify_result(ssl));
             }
             let verify = SSL_get_verify_result(ssl);
             if verify != 0 {
-                SSL_free(ssl); SSL_CTX_free(ctx);
+                SSL_free(ssl);
                 return Err(format!("TLS certificate verification failed (code {verify})"));
             }
-            Ok(Self { ssl, ctx, stream })
+            Ok(Self { ssl, stream })
         }
     }
 
@@ -657,7 +787,7 @@ impl Drop for TlsConn {
     fn drop(&mut self) {
         unsafe {
             SSL_free(self.ssl);
-            SSL_CTX_free(self.ctx);
+            // ctx is the shared process-wide context: never freed here.
         }
     }
 }
