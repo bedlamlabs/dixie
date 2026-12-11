@@ -133,6 +133,14 @@ pub struct Options {
     pub method: String,
     /// Request body (sent with Content-Length when non-empty).
     pub body: Vec<u8>,
+    /// Absolute deadline for the whole exchange (connect + transfer).
+    /// Enforced in connect (connect_timeout) and in BodyReader fills —
+    /// per-operation socket timeouts alone cannot bound total time.
+    pub deadline: Option<std::time::Instant>,
+    /// Shared remaining-byte budget charged per wire byte read inside
+    /// BodyReader::fill; exceeded → fetch aborts immediately, even
+    /// mid-body, across all concurrent fetches sharing the Arc.
+    pub byte_budget: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +160,11 @@ pub fn fetch(url: &str, opts: &Options) -> Result<Response, String> {
     let mut current = url.to_string();
     let mut hop_opts = opts.clone();
     for _hop in 0..=10 {
+        // Streaming hooks fire only for the first (direct) response:
+        // after any redirect the scanner's base URL (the request URL)
+        // no longer names the accepted document, so suppress
+        // speculation entirely rather than guess (dx1 re-review).
+        if _hop > 0 { hop_opts.chunk_hook = None; }
         let parsed = parse_url(&current)?;
         if !opts.allow_private && is_private_host(&parsed.host) {
             return Err(format!("SSRF_BLOCKED: {} resolves to a private/loopback address (pass --allow-private to override)", parsed.host));
@@ -213,18 +226,21 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
     // is the one case we retry on a freshly opened connection.
     if let Some(mut conn) = pool_take(u).filter(|c| conn_peer_allowed(c, opts.allow_private)) {
         conn.set_timeouts(timeout);
-        match send_and_read(&mut conn, &request, opts.chunk_hook.clone()) {
+        match send_and_read(&mut conn, &request, opts.chunk_hook.clone(), opts.deadline, opts.byte_budget.clone()) {
             Ok((raw, clean)) => {
                 recycle(u, conn, &raw, clean);
                 return finalize(raw);
             }
-            Err(err) if err.before_headers => { /* stale pooled connection: retry once, fresh */ }
+            // Retry on a fresh connection only when replay is provably
+            // safe: nothing was written, or the method is GET/HEAD. A
+            // written POST (e.g. login) is never silently resubmitted.
+            Err(err) if err.before_headers && replay_safe(&opts.method, err.sent_bytes) => { /* stale pooled connection: retry once, fresh */ }
             Err(err) => return Err(err.message),
         }
     }
 
     let mut conn = connect(u, opts, timeout)?;
-    let (raw, clean) = send_and_read(&mut conn, &request, opts.chunk_hook.clone()).map_err(|e| e.message)?;
+    let (raw, clean) = send_and_read(&mut conn, &request, opts.chunk_hook.clone(), opts.deadline, opts.byte_budget.clone()).map_err(|e| e.message)?;
     recycle(u, conn, &raw, clean);
     finalize(raw)
 }
@@ -306,13 +322,24 @@ fn redirect_action(status: u16, from: &Url, to: &Url, method: &str, has_body: bo
     let cross_origin = origin_changed(from, to);
     let is_get = method.is_empty() || method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
     if cross_origin && (has_body || has_auth) { return RedirectAction::Refuse; }
-    if !is_get && matches!(status, 301 | 302 | 303) {
-        // Method rewrite drops the body; cross-origin already refused
-        // above when a body/auth was present.
+    // Method rewrite rules (dx1 re-review): 303 rewrites any non-GET/HEAD
+    // to GET; 301/302 rewrite only POST. Other methods preserve.
+    if !is_get && status == 303 { return RedirectAction::FollowAsGet; }
+    if method.eq_ignore_ascii_case("POST") && matches!(status, 301 | 302) {
         return RedirectAction::FollowAsGet;
     }
     if !is_get && has_body && cross_origin { return RedirectAction::Refuse; }
     RedirectAction::Follow
+}
+
+/// A pooled-connection retry replays the request on a fresh connection.
+/// Safe only when provably nothing was sent (sent_bytes == 0, e.g. stale
+/// pooled conn refused the first write) or the method is replay-safe
+/// (GET/HEAD). A written non-idempotent request (login POST) whose
+/// response was lost must never be silently resubmitted (dx1 finding).
+fn replay_safe(method: &str, sent_bytes: usize) -> bool {
+    if sent_bytes == 0 { return true; }
+    method.is_empty() || method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
 }
 
 // ---------------------------------------------------------------------------
@@ -393,9 +420,21 @@ impl Conn {
         stream.set_write_timeout(Some(timeout)).ok();
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+    /// Returns (bytes_written_before_error, error) on failure so callers
+    /// can prove whether any part of the request reached the peer.
+    fn write_all(&mut self, bytes: &[u8]) -> Result<usize, (usize, String)> {
         match self {
-            Conn::Http(s) => s.write_all(bytes).map_err(|e| e.to_string()),
+            Conn::Http(s) => {
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    match s.write(&bytes[off..]) {
+                        Ok(0) => return Err((off, "write returned 0".into())),
+                        Ok(n) => off += n,
+                        Err(e) => return Err((off, e.to_string())),
+                    }
+                }
+                Ok(off)
+            }
             #[cfg(has_openssl)]
             Conn::Tls(t) => t.write_all(bytes),
         }
@@ -405,7 +444,7 @@ impl Conn {
 fn connect(u: &Url, opts: &Options, timeout: Duration) -> Result<Conn, String> {
     if u.scheme == "https" {
         #[cfg(has_openssl)]
-        { TlsConn::connect(u, timeout, opts.allow_private).map(Conn::Tls) }
+        { TlsConn::connect(u, timeout, opts.allow_private, opts.deadline).map(Conn::Tls) }
         #[cfg(not(has_openssl))]
         { let _ = timeout; Err("https unavailable: OpenSSL not found at build time".into()) }
     } else {
@@ -413,7 +452,11 @@ fn connect(u: &Url, opts: &Options, timeout: Duration) -> Result<Conn, String> {
         let mut stream_opt: Option<TcpStream> = None;
         for a in resolve_cached(&u.host, u.port) {
             if !addr_allowed(&a, opts.allow_private) { continue; }
-            match TcpStream::connect(a) {
+            let dur = match opts.deadline {
+                Some(d) => match d.saturating_duration_since(std::time::Instant::now()) { z if z.is_zero() => continue, z => z.min(timeout) },
+                None => timeout,
+            };
+            match TcpStream::connect_timeout(&a, dur) {
                 Ok(s) => { stream_opt = Some(s); break; }
                 Err(e) => last_err = Some(e),
             }
@@ -464,27 +507,32 @@ fn response_allows_reuse(version: &str, status: u16, headers: &HashMap<String, S
 
 struct ExchangeError {
     message: String,
-    /// True when nothing of the response had been read yet, so the request
-    /// can safely be retried on another connection.
+    /// True when nothing of the response had been read yet.
     before_headers: bool,
+    /// Bytes of the request provably written before the failure;
+    /// usize::MAX for read-phase errors (full request was sent).
+    sent_bytes: usize,
 }
 
 impl ExchangeError {
-    fn early(message: impl Into<String>) -> Self { Self { message: message.into(), before_headers: true } }
-    fn late(message: impl Into<String>) -> Self { Self { message: message.into(), before_headers: false } }
+    fn early(message: impl Into<String>) -> Self { Self { message: message.into(), before_headers: true, sent_bytes: usize::MAX } }
+    fn late(message: impl Into<String>) -> Self { Self { message: message.into(), before_headers: false, sent_bytes: usize::MAX } }
 }
 
 /// Send one request and read its framed response. The bool is true when the
 /// connection sits exactly on a message boundary and may be pooled.
-fn send_and_read(conn: &mut Conn, request: &[u8], hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>) -> Result<(RawResponse, bool), ExchangeError> {
-    conn.write_all(request).map_err(|e| ExchangeError::early(format!("write request: {e}")))?;
-    read_response(conn, hook)
+fn send_and_read(conn: &mut Conn, request: &[u8], hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>, deadline: Option<std::time::Instant>, byte_budget: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>) -> Result<(RawResponse, bool), ExchangeError> {
+    conn.write_all(request).map_err(|(sent, e)| ExchangeError { message: format!("write request: {e}"), before_headers: true, sent_bytes: sent })?;
+    read_response(conn, hook, deadline, byte_budget)
 }
 
-fn read_response(conn: &mut Conn, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>) -> Result<(RawResponse, bool), ExchangeError> {
+fn read_response(conn: &mut Conn, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>, deadline: Option<std::time::Instant>, byte_budget: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>) -> Result<(RawResponse, bool), ExchangeError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     let header_end = loop {
+        if let Some(d) = deadline {
+            if std::time::Instant::now() > d { return Err(ExchangeError::early("deadline exceeded")); }
+        }
         if let Some(pos) = find_header_end(&buf) { break pos; }
         if buf.len() > MAX_HEADER_BYTES { return Err(ExchangeError::early("HTTP response headers too large")); }
         let n = conn.read_source(&mut chunk).map_err(|e| ExchangeError::early(format!("read response: {e}")))?;
@@ -508,7 +556,7 @@ fn read_response(conn: &mut Conn, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Se
         (Some(h), _) => Some(h.clone()),
         (None, _) => None,
     };
-    let mut reader = BodyReader::new(conn, pending).with_hook(eff_hook);
+    let mut reader = BodyReader::new(conn, pending).with_hook(eff_hook).with_budget(deadline, byte_budget);
     let body = read_body(&mut reader, status, &headers).map_err(|e| ExchangeError::late(format!("read response body: {e}")))?;
     let clean = reader.at_clean_boundary();
     Ok((RawResponse { version, status, headers, body }, clean))
@@ -555,13 +603,21 @@ struct BodyReader<'a, S: ReadSource> {
     buf: Vec<u8>,
     pos: usize,
     hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    deadline: Option<std::time::Instant>,
+    byte_budget: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl<'a, S: ReadSource> BodyReader<'a, S> {
-    fn new(source: &'a mut S, pending: Vec<u8>) -> Self { Self { source, buf: pending, pos: 0, hook: None } }
+    fn new(source: &'a mut S, pending: Vec<u8>) -> Self { Self { source, buf: pending, pos: 0, hook: None, deadline: None, byte_budget: None } }
 
     fn with_hook(mut self, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>) -> Self {
         self.hook = hook;
+        self
+    }
+
+    fn with_budget(mut self, deadline: Option<std::time::Instant>, byte_budget: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>) -> Self {
+        self.deadline = deadline;
+        self.byte_budget = byte_budget;
         self
     }
 
@@ -573,7 +629,13 @@ impl<'a, S: ReadSource> BodyReader<'a, S> {
     }
 
     /// Discard consumed bytes, then pull more from the source.
+    /// Enforces the shared absolute deadline and byte budget *during*
+    /// transfer (dx1 re-review): once spent, reading stops immediately
+    /// rather than after the response materializes.
     fn fill(&mut self) -> Result<bool, String> {
+        if let Some(d) = self.deadline {
+            if std::time::Instant::now() > d { return Err("deadline exceeded".into()); }
+        }
         if self.pos > 0 {
             self.buf.drain(..self.pos);
             self.pos = 0;
@@ -581,6 +643,12 @@ impl<'a, S: ReadSource> BodyReader<'a, S> {
         let mut chunk = [0u8; 16 * 1024];
         let n = self.source.read_source(&mut chunk)?;
         if n == 0 { return Ok(false); }
+        if let Some(budget) = &self.byte_budget {
+            let charged = budget.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |rem| {
+                if rem >= n { Some(rem - n) } else { None }
+            });
+            if charged.is_err() { return Err("byte budget exceeded".into()); }
+        }
         self.buf.extend_from_slice(&chunk[..n]);
         Ok(true)
     }
@@ -805,6 +873,7 @@ fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
             let r = inflate(&mut zs, 0);
             let produced = chunk.len() - zs.avail_out as usize;
             out.extend_from_slice(&chunk[..produced]);
+            if out.len() > MAX_BODY_BYTES { inflateEnd(&mut zs); return Err(format!("body too large after gunzip: {}", out.len())); }
             if r == 1 { break; } // Z_STREAM_END
             if r != 0 { inflateEnd(&mut zs); return Err(format!("inflate failed: {r}")); }
             if produced == 0 { break; }
@@ -931,7 +1000,7 @@ unsafe impl Send for TlsConn {}
 
 #[cfg(has_openssl)]
 impl TlsConn {
-    fn connect(u: &Url, timeout: Duration, allow_private: bool) -> Result<Self, String> {
+    fn connect(u: &Url, timeout: Duration, allow_private: bool, deadline: Option<std::time::Instant>) -> Result<Self, String> {
         unsafe {
             // DIXIE_NET_TIMING=1: per-phase connect breakdown (diagnostics).
             let timing = std::env::var_os("DIXIE_NET_TIMING").is_some();
@@ -943,7 +1012,11 @@ impl TlsConn {
             let mut stream_opt: Option<TcpStream> = None;
             for a in &addrs {
                 if !addr_allowed(a, allow_private) { continue; }
-                match TcpStream::connect(a) {
+                let dur = match deadline {
+                    Some(d) => match d.saturating_duration_since(std::time::Instant::now()) { z if z.is_zero() => continue, z => z.min(timeout) },
+                    None => timeout,
+                };
+                match TcpStream::connect_timeout(a, dur) {
                     Ok(s) => { stream_opt = Some(s); break; }
                     Err(e) => last_err = Some(e),
                 }
@@ -985,15 +1058,15 @@ impl TlsConn {
         }
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<usize, (usize, String)> {
         unsafe {
-            let mut off = 0;
+            let mut off = 0usize;
             while off < bytes.len() {
                 let n = SSL_write(self.ssl, bytes[off..].as_ptr() as *const c_void, (bytes.len() - off) as c_int);
-                if n <= 0 { return Err(tls_err_str("TLS write failed")); }
+                if n <= 0 { return Err((off, tls_err_str("TLS write failed"))); }
                 off += n as usize;
             }
-            Ok(())
+            Ok(off)
         }
     }
 
@@ -1050,6 +1123,85 @@ mod tests {
         // Plain GET follows anywhere (headers stripped by caller).
         assert_eq!(redirect_action(302, &a, &cross, "GET", false, false), RedirectAction::Follow);
         assert_eq!(redirect_action(301, &a, &cross, "", false, false), RedirectAction::Follow);
+        // 301/302 rewrite only POST; other methods preserve on 301/302,
+        // rewrite on 303 (dx1 re-review).
+        assert_eq!(redirect_action(302, &a, &same, "PUT", true, false), RedirectAction::Follow);
+        assert_eq!(redirect_action(301, &a, &same, "DELETE", true, false), RedirectAction::Follow);
+        assert_eq!(redirect_action(303, &a, &same, "PUT", true, false), RedirectAction::FollowAsGet);
+        assert_eq!(redirect_action(303, &a, &same, "DELETE", true, false), RedirectAction::FollowAsGet);
+    }
+
+    #[test]
+    fn replay_safe_rules() {
+        // Nothing sent: always safe (stale pooled conn refused first write).
+        assert!(replay_safe("POST", 0));
+        // Partially/fully sent: only GET/HEAD may replay.
+        assert!(!replay_safe("POST", 10));
+        assert!(!replay_safe("POST", usize::MAX));
+        assert!(!replay_safe("PUT", 10));
+        assert!(replay_safe("GET", usize::MAX));
+        assert!(replay_safe("HEAD", 42));
+        assert!(replay_safe("", 42));
+    }
+
+    #[test]
+    fn post_cross_origin_redirect_refused_integration() {
+        // Socket-level: a credential-bearing POST whose endpoint 302s to a
+        // different port (different origin) must be refused, and the
+        // redirect target must receive nothing (dx1 re-review finding 2).
+        use std::io::{Read as _, Write as _};
+        fn serve(listener: std::net::TcpListener, seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>, target: Option<u16>) -> std::thread::JoinHandle<()> {
+            listener.set_nonblocking(true).unwrap();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_nonblocking(false).ok();
+                            s.set_read_timeout(Some(std::time::Duration::from_millis(500))).ok();
+                            let mut buf = [0u8; 4096];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            seen.lock().unwrap().push(req.lines().next().unwrap_or("").to_string());
+                            if let Some(tport) = target {
+                                let loc = format!("http://127.0.0.1:{tport}/collect");
+                                let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+                            } else {
+                                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        }
+        let listener_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let seen_a = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_b = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ha = serve(listener_a, seen_a.clone(), Some(port_b));
+        let hb = serve(listener_b, seen_b.clone(), None);
+        let url = format!("http://127.0.0.1:{port_a}/login");
+        let opts = Options {
+            method: "POST".into(), body: b"{\"email\":\"a@bedl.am\"}".to_vec(),
+            allow_private: true, timeout_ms: 5000,
+            headers: vec![("Authorization".into(), "Bearer dummy".into())],
+            ..Default::default()
+        };
+        let r = fetch(&url, &opts);
+        let _ = ha.join();
+        let _ = hb.join();
+        let err = r.expect_err("cross-origin POST redirect must be refused");
+        assert!(err.contains("refusing cross-origin redirect"), "unexpected error: {err}");
+        let seen_a = seen_a.lock().unwrap();
+        assert_eq!(seen_a.len(), 1, "login server should see exactly one request: {seen_a:?}");
+        assert!(seen_a[0].contains("POST /login"), "first request: {}", seen_a[0]);
+        assert!(seen_b.lock().unwrap().is_empty(), "redirect target must receive nothing");
     }
 
     #[test]
