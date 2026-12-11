@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-const VERSION: &str = "1.0.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug)]
 struct Opts {
@@ -1221,7 +1221,7 @@ fn page_json(loaded: &Loaded, page: &Page) -> String {
     s.push_str(&format!("  \"errors\": [{}],\n", errs.join(", ")));
     let cons: Vec<String> = loaded.console.iter().map(|c| jstr(c)).collect();
     s.push_str(&format!("  \"console\": [{}],\n", cons.join(", ")));
-    s.push_str(&format!("  \"_meta\": {{\"renderMs\": {}, \"parseMs\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"engine\": \"dixie-1.0\"}}\n", loaded.render_ms, loaded.parse_ms, loaded.scripts_executed, loaded.scripts_failed));
+    s.push_str(&format!("  \"_meta\": {{\"renderMs\": {}, \"parseMs\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"engine\": \"dixie-1.0.1\"}}\n", loaded.render_ms, loaded.parse_ms, loaded.scripts_executed, loaded.scripts_failed));
     s.push('}');
     s
 }

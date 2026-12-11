@@ -1,6 +1,6 @@
 {
   "name": "@bedlamlabs/dixie",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "DOM-level CLI browser for AI agents. Render pages, query elements, run tests, capture network activity — all without a real browser.",
   "type": "module",
   "main": "./src/index.ts",
