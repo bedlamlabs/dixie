@@ -1,0 +1,781 @@
+{
+ "label": "2026-12-11-m3-table",
+ "runsPerEngine": 3,
+ "scenarios": {
+  "https://example.com": {
+   "dixie-rust": {
+    "medianWallMs": 123,
+    "medianRssMB": 13,
+    "medianOutKB": 1.2,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 125,
+      "rssMB": 13,
+      "rc": 0,
+      "outBytes": 1256
+     },
+     {
+      "wallMs": 123,
+      "rssMB": 12,
+      "rc": 0,
+      "outBytes": 1256
+     },
+     {
+      "wallMs": 111,
+      "rssMB": 13,
+      "rc": 0,
+      "outBytes": 1256
+     }
+    ]
+   },
+   "dixie-ts": {
+    "medianWallMs": 344,
+    "medianRssMB": 70,
+    "medianOutKB": 0.9,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 355,
+      "rssMB": 70,
+      "rc": 0,
+      "outBytes": 952
+     },
+     {
+      "wallMs": 344,
+      "rssMB": 70,
+      "rc": 0,
+      "outBytes": 951
+     },
+     {
+      "wallMs": 339,
+      "rssMB": 71,
+      "rc": 0,
+      "outBytes": 951
+     }
+    ]
+   },
+   "lightpanda-md": {
+    "medianWallMs": 219,
+    "medianRssMB": 22,
+    "medianOutKB": 1.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 336,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 219,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 209,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     }
+    ]
+   },
+   "lightpanda-md-w2s": {
+    "medianWallMs": 217,
+    "medianRssMB": 22,
+    "medianOutKB": 1.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 200,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 217,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 219,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     }
+    ]
+   },
+   "lightpanda-semantic": {
+    "medianWallMs": 214,
+    "medianRssMB": 22,
+    "medianOutKB": 1.4,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 213,
+      "rssMB": 23,
+      "rc": 0,
+      "outBytes": 1462
+     },
+     {
+      "wallMs": 214,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1462
+     },
+     {
+      "wallMs": 216,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1462
+     }
+    ]
+   },
+   "chrome-dumpdom": {
+    "medianWallMs": 1519,
+    "medianRssMB": 191,
+    "medianOutKB": 2.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 2113,
+      "rssMB": 193,
+      "rc": 0,
+      "outBytes": 2375
+     },
+     {
+      "wallMs": 1519,
+      "rssMB": 191,
+      "rc": 0,
+      "outBytes": 2375
+     },
+     {
+      "wallMs": 1062,
+      "rssMB": 190,
+      "rc": 0,
+      "outBytes": 2375
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 54,
+    "medianRssMB": 7,
+    "medianOutKB": 0.6,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 57,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 577
+     },
+     {
+      "wallMs": 52,
+      "rssMB": 7,
+      "rc": 0,
+      "outBytes": 577
+     },
+     {
+      "wallMs": 54,
+      "rssMB": 7,
+      "rc": 0,
+      "outBytes": 577
+     }
+    ]
+   }
+  },
+  "https://mccalebhomedesigns.com": {
+   "dixie-rust": {
+    "medianWallMs": 309,
+    "medianRssMB": 14,
+    "medianOutKB": 72.4,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 339,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 74127
+     },
+     {
+      "wallMs": 262,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 74127
+     },
+     {
+      "wallMs": 309,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 74127
+     }
+    ]
+   },
+   "dixie-ts": {
+    "medianWallMs": 402,
+    "medianRssMB": 79,
+    "medianOutKB": 33.6,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 398,
+      "rssMB": 79,
+      "rc": 0,
+      "outBytes": 34439
+     },
+     {
+      "wallMs": 402,
+      "rssMB": 78,
+      "rc": 0,
+      "outBytes": 34438
+     },
+     {
+      "wallMs": 408,
+      "rssMB": 79,
+      "rc": 0,
+      "outBytes": 34439
+     }
+    ]
+   },
+   "lightpanda-md": {
+    "medianWallMs": 5166,
+    "medianRssMB": 45,
+    "medianOutKB": 8.5,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 5230,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 8680
+     },
+     {
+      "wallMs": 5156,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 8680
+     },
+     {
+      "wallMs": 5166,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 8680
+     }
+    ]
+   },
+   "lightpanda-md-w2s": {
+    "medianWallMs": 2227,
+    "medianRssMB": 45,
+    "medianOutKB": 8.5,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 2280,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 8680
+     },
+     {
+      "wallMs": 2206,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 8680
+     },
+     {
+      "wallMs": 2227,
+      "rssMB": 44,
+      "rc": 0,
+      "outBytes": 8680
+     }
+    ]
+   },
+   "lightpanda-semantic": {
+    "medianWallMs": 5168,
+    "medianRssMB": 45,
+    "medianOutKB": 7.0,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 5214,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 7193
+     },
+     {
+      "wallMs": 5160,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 7193
+     },
+     {
+      "wallMs": 5168,
+      "rssMB": 45,
+      "rc": 0,
+      "outBytes": 7193
+     }
+    ]
+   },
+   "chrome-dumpdom": {
+    "medianWallMs": 1657,
+    "medianRssMB": 195,
+    "medianOutKB": 58.4,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 4543,
+      "rssMB": 195,
+      "rc": 0,
+      "outBytes": 59809
+     },
+     {
+      "wallMs": 1598,
+      "rssMB": 195,
+      "rc": 0,
+      "outBytes": 59809
+     },
+     {
+      "wallMs": 1657,
+      "rssMB": 195,
+      "rc": 0,
+      "outBytes": 59809
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 108,
+    "medianRssMB": 6,
+    "medianOutKB": 56.9,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 107,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 58237
+     },
+     {
+      "wallMs": 108,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 58237
+     },
+     {
+      "wallMs": 117,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 58237
+     }
+    ]
+   }
+  },
+  "https://thriveos.pro": {
+   "dixie-rust": {
+    "medianWallMs": 334,
+    "medianRssMB": 13,
+    "medianOutKB": 51.5,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 541,
+      "rssMB": 13,
+      "rc": 0,
+      "outBytes": 52726
+     },
+     {
+      "wallMs": 334,
+      "rssMB": 13,
+      "rc": 0,
+      "outBytes": 52726
+     },
+     {
+      "wallMs": 334,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 52726
+     }
+    ]
+   },
+   "dixie-ts": {
+    "medianWallMs": 825,
+    "medianRssMB": 75,
+    "medianOutKB": 36.1,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 819,
+      "rssMB": 75,
+      "rc": 0,
+      "outBytes": 36991
+     },
+     {
+      "wallMs": 859,
+      "rssMB": 78,
+      "rc": 0,
+      "outBytes": 36991
+     },
+     {
+      "wallMs": 825,
+      "rssMB": 75,
+      "rc": 0,
+      "outBytes": 36991
+     }
+    ]
+   },
+   "lightpanda-md": {
+    "medianWallMs": 706,
+    "medianRssMB": 26,
+    "medianOutKB": 4.0,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 783,
+      "rssMB": 26,
+      "rc": 0,
+      "outBytes": 4066
+     },
+     {
+      "wallMs": 667,
+      "rssMB": 26,
+      "rc": 0,
+      "outBytes": 4066
+     },
+     {
+      "wallMs": 706,
+      "rssMB": 26,
+      "rc": 0,
+      "outBytes": 4066
+     }
+    ]
+   },
+   "lightpanda-md-w2s": {
+    "medianWallMs": 676,
+    "medianRssMB": 26,
+    "medianOutKB": 4.0,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 676,
+      "rssMB": 26,
+      "rc": 0,
+      "outBytes": 4066
+     },
+     {
+      "wallMs": 630,
+      "rssMB": 27,
+      "rc": 0,
+      "outBytes": 4066
+     },
+     {
+      "wallMs": 730,
+      "rssMB": 26,
+      "rc": 0,
+      "outBytes": 4066
+     }
+    ]
+   },
+   "lightpanda-semantic": {
+    "medianWallMs": 685,
+    "medianRssMB": 26,
+    "medianOutKB": 3.8,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 677,
+      "rssMB": 27,
+      "rc": 0,
+      "outBytes": 3844
+     },
+     {
+      "wallMs": 715,
+      "rssMB": 26,
+      "rc": 0,
+      "outBytes": 3844
+     },
+     {
+      "wallMs": 685,
+      "rssMB": 26,
+      "rc": 0,
+      "outBytes": 3844
+     }
+    ]
+   },
+   "chrome-dumpdom": {
+    "medianWallMs": 1851,
+    "medianRssMB": 194,
+    "medianOutKB": 55.8,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 1894,
+      "rssMB": 194,
+      "rc": 0,
+      "outBytes": 57159
+     },
+     {
+      "wallMs": 1851,
+      "rssMB": 194,
+      "rc": 0,
+      "outBytes": 57159
+     },
+     {
+      "wallMs": 1472,
+      "rssMB": 195,
+      "rc": 0,
+      "outBytes": 57159
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 272,
+    "medianRssMB": 6,
+    "medianOutKB": 38.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 248,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 39268
+     },
+     {
+      "wallMs": 272,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 39268
+     },
+     {
+      "wallMs": 321,
+      "rssMB": 7,
+      "rc": 0,
+      "outBytes": 39268
+     }
+    ]
+   }
+  },
+  "https://jobsift.app": {
+   "dixie-rust": {
+    "medianWallMs": 385,
+    "medianRssMB": 17,
+    "medianOutKB": 59.8,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 1049,
+      "rssMB": 17,
+      "rc": 0,
+      "outBytes": 61256
+     },
+     {
+      "wallMs": 372,
+      "rssMB": 17,
+      "rc": 0,
+      "outBytes": 61255
+     },
+     {
+      "wallMs": 385,
+      "rssMB": 17,
+      "rc": 0,
+      "outBytes": 61255
+     }
+    ]
+   },
+   "dixie-ts": {
+    "medianWallMs": 562,
+    "medianRssMB": 73,
+    "medianOutKB": 35.7,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 586,
+      "rssMB": 73,
+      "rc": 0,
+      "outBytes": 36520
+     },
+     {
+      "wallMs": 562,
+      "rssMB": 75,
+      "rc": 0,
+      "outBytes": 36521
+     },
+     {
+      "wallMs": 550,
+      "rssMB": 71,
+      "rc": 0,
+      "outBytes": 36520
+     }
+    ]
+   },
+   "lightpanda-md": {
+    "medianWallMs": 5165,
+    "medianRssMB": 31,
+    "medianOutKB": 5.0,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 5169,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5091
+     },
+     {
+      "wallMs": 5165,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5091
+     },
+     {
+      "wallMs": 5157,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5091
+     }
+    ]
+   },
+   "lightpanda-md-w2s": {
+    "medianWallMs": 2192,
+    "medianRssMB": 32,
+    "medianOutKB": 5.0,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 2187,
+      "rssMB": 32,
+      "rc": 0,
+      "outBytes": 5091
+     },
+     {
+      "wallMs": 2194,
+      "rssMB": 32,
+      "rc": 0,
+      "outBytes": 5091
+     },
+     {
+      "wallMs": 2192,
+      "rssMB": 32,
+      "rc": 0,
+      "outBytes": 5091
+     }
+    ]
+   },
+   "lightpanda-semantic": {
+    "medianWallMs": 5163,
+    "medianRssMB": 31,
+    "medianOutKB": 7.5,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 5163,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 7660
+     },
+     {
+      "wallMs": 5218,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 7660
+     },
+     {
+      "wallMs": 5153,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 7660
+     }
+    ]
+   },
+   "chrome-dumpdom": {
+    "medianWallMs": 1356,
+    "medianRssMB": 193,
+    "medianOutKB": 51.0,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 2161,
+      "rssMB": 184,
+      "rc": 0,
+      "outBytes": 52186
+     },
+     {
+      "wallMs": 1273,
+      "rssMB": 193,
+      "rc": 0,
+      "outBytes": 52186
+     },
+     {
+      "wallMs": 1356,
+      "rssMB": 194,
+      "rc": 0,
+      "outBytes": 52186
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 64,
+    "medianRssMB": 6,
+    "medianOutKB": 50.6,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 64,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 51815
+     },
+     {
+      "wallMs": 81,
+      "rssMB": 7,
+      "rc": 0,
+      "outBytes": 51815
+     },
+     {
+      "wallMs": 58,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 51815
+     }
+    ]
+   }
+  }
+ },
+ "dixieRustStartup": {
+  "wallMs": 6,
+  "runs": [
+   {
+    "wallMs": 6,
+    "rssMB": 2,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 9,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 7,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 5,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 5,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   }
+  ]
+ },
+ "budgetFailures": [
+  "https://thriveos.pro wall 334ms > 25% budget 279ms",
+  "https://jobsift.app wall 385ms > 25% budget 342ms"
+ ]
+}
