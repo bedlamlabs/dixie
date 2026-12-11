@@ -19,6 +19,8 @@ const SHIFT: u32 = if cfg!(all(target_pointer_width = "64", any(target_arch = "x
 const fn mkval(tag: u64, val: u64) -> JSValue { (tag << SHIFT) | (val & 0xFFFF_FFFF) }
 pub const UNDEFINED: JSValue = mkval(3, 0);
 const JS_EVAL_TYPE_GLOBAL: c_int = 0;
+const JS_EVAL_TYPE_MODULE: c_int = 1 << 0; // quickjs.h: module code
+const JS_EVAL_FLAG_COMPILE_ONLY: c_int = 1 << 5; // quickjs.h: return the compiled module/function object
 const JS_PROP_C_W_E: c_int = 1 | 2 | 4;
 const JS_PROP_CONFIGURABLE_ENUMERABLE: c_int = 1 | 4;
 
@@ -28,6 +30,9 @@ type JSCFunction = unsafe extern "C" fn(*mut JSContext, JSValue, c_int, *const J
 type JCSetterFunction = unsafe extern "C" fn(*mut JSContext, JSValue, JSValue) -> JSValue;
 type JSClassFinalizer = unsafe extern "C" fn(*mut JSRuntime, JSValue);
 type JSInterruptHandler = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type JSModuleDef = c_void;
+type JSModuleNormalizeFunc = unsafe extern "C" fn(*mut JSContext, *const c_char, *const c_char, *mut c_void) -> *mut c_char;
+type JSModuleLoaderFunc = unsafe extern "C" fn(*mut JSContext, *const c_char, *mut c_void) -> *mut JSModuleDef;
 
 #[repr(C)]
 struct JSClassDef {
@@ -66,6 +71,10 @@ extern "C" {
     fn JS_NewAtom(ctx: *mut JSContext, str: *const c_char) -> u32;
     fn JS_SetInterruptHandler(rt: *mut JSRuntime, cb: Option<JSInterruptHandler>, opaque: *mut c_void);
     fn JS_ExecutePendingJob(rt: *mut JSRuntime, pctx: *mut *mut JSContext) -> c_int;
+    fn JS_SetModuleLoaderFunc(rt: *mut JSRuntime, module_normalize: Option<JSModuleNormalizeFunc>, module_loader: Option<JSModuleLoaderFunc>, opaque: *mut c_void);
+    fn JS_ThrowReferenceError(ctx: *mut JSContext, fmt: *const c_char, ...) -> JSValue;
+    fn js_malloc(ctx: *mut JSContext, size: usize) -> *mut c_void;
+    fn js_free(ctx: *mut JSContext, ptr: *mut c_void);
 }
 
 fn new_int(v: i32) -> JSValue { mkval(0, v as u32 as u64) }
@@ -104,6 +113,139 @@ fn eval_code(ctx: *mut JSContext, code: &str) -> JSValue {
         let buf = std::ffi::CString::new(code).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
         let len = buf.as_bytes().len();
         JS_Eval(ctx, buf.as_ptr(), len, name.as_ptr(), JS_EVAL_TYPE_GLOBAL)
+    }
+}
+
+// ---------- ES modules (type=module) ----------
+//
+// Entry scripts labeled "module:<url>" evaluate with JS_EVAL_TYPE_MODULE
+// (the remainder of the label is the module's own URL: filename and import
+// base). Imports resolve through a QuickJS module loader pair registered
+// only when a module script is present, before any evaluation:
+//   - module_normalize joins the specifier against the importing module's
+//     URL (net::resolve). Bare specifiers ("react") have no registry/CDN
+//     mapping in this engine and fail cleanly as module-not-found.
+//   - module_loader fetches the normalized URL via crate::net (SSRF checks
+//     and allow_private apply; the timeout comes from the page's remaining
+//     deadline budget) and compiles it as a module. Fetch/compile failures
+//     throw a JS ReferenceError so the importing module fails cleanly and
+//     gets recorded, not a crash.
+// QuickJS dedupes loaded modules by normalized name, so each URL is fetched
+// at most once per page.
+//
+// Not handled yet: bare package specifiers (no registry), import attributes
+// (with { type: "json" } — everything compiles as JS), data:/blob: URLs
+// (handed to net::fetch and fail cleanly), import.meta is an empty object
+// (no url/env fields), top-level await (this QuickJS predates TLA), and
+// dynamic import() inside classic scripts when no module entry is present
+// (loader unregistered → clean "could not load module" error).
+
+/// A bare module specifier names a package, not a URL or a path relative to
+/// the importer ("react", "lodash/merge"). Anything with ./ ../ / // or a
+/// scheme prefix (":") is resolvable.
+pub fn is_bare_specifier(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && !s.starts_with("./") && !s.starts_with("../") && !s.starts_with('/') && !s.contains(':')
+}
+
+/// Resolve an import specifier against the referring module's URL.
+/// Err(msg) for bare specifiers (module-not-found).
+pub fn resolve_module_specifier(base: &str, specifier: &str) -> Result<String, String> {
+    let spec = specifier.trim();
+    if is_bare_specifier(spec) {
+        return Err(format!("bare module specifier '{spec}' is not supported (no package registry in this engine; import by URL)"));
+    }
+    Ok(net::resolve(base, spec))
+}
+
+unsafe fn cstr_to_string(p: *const c_char) -> String {
+    if p.is_null() { return String::new(); }
+    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+}
+
+unsafe fn throw_reference_error(ctx: *mut JSContext, msg: &str) -> JSValue {
+    let cmsg = std::ffi::CString::new(msg.replace('\0', " "))
+        .unwrap_or_else(|_| std::ffi::CString::new("module error").unwrap());
+    JS_ThrowReferenceError(ctx, b"%s\0".as_ptr() as *const c_char, cmsg.as_ptr())
+}
+
+// Returns the module specifier (js_malloc'd; QuickJS frees it with js_free).
+unsafe extern "C" fn module_normalize(ctx: *mut JSContext, module_base_name: *const c_char, module_name: *const c_char, _opaque: *mut c_void) -> *mut c_char {
+    let base = cstr_to_string(module_base_name);
+    let spec = cstr_to_string(module_name);
+    match resolve_module_specifier(&base, &spec) {
+        Ok(full) => {
+            let bytes = full.as_bytes();
+            let p = js_malloc(ctx, bytes.len() + 1) as *mut u8;
+            if p.is_null() {
+                throw_reference_error(ctx, "out of memory in module normalize");
+                return std::ptr::null_mut();
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            *p.add(bytes.len()) = 0;
+            p as *mut c_char
+        }
+        Err(msg) => {
+            throw_reference_error(ctx, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+unsafe extern "C" fn module_loader(ctx: *mut JSContext, module_name: *const c_char, _opaque: *mut c_void) -> *mut JSModuleDef {
+    let name = cstr_to_string(module_name);
+    // page fetch options: remaining deadline budget; SSRF policy from PageState
+    let (allow_private, remaining_ms) = STATE.try_with(|s| {
+        let b = s.borrow();
+        b.as_ref().map(|st| (st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)).unwrap_or((false, 0))
+    }).unwrap_or((false, 0));
+    let opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+    let resp = match net::fetch(&name, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            throw_reference_error(ctx, &format!("could not load module '{name}': {e}"));
+            return std::ptr::null_mut();
+        }
+    };
+    if !(200..300).contains(&resp.status) {
+        throw_reference_error(ctx, &format!("could not load module '{name}': HTTP {}", resp.status));
+        return std::ptr::null_mut();
+    }
+    let body = resp.text_lossy();
+    let cname = match std::ffi::CString::new(name.clone()) {
+        Ok(c) => c,
+        Err(_) => { throw_reference_error(ctx, &format!("module URL contains NUL: '{name}'")); return std::ptr::null_mut(); }
+    };
+    // QuickJS's tokenizer reads one byte past buf_end in some paths; pass a
+    // NUL-terminated copy so the sentinel is a real NUL (same as eval_code).
+    let buf = match std::ffi::CString::new(body) {
+        Ok(b) => b,
+        Err(_) => { throw_reference_error(ctx, &format!("module '{name}' body contains NUL byte")); return std::ptr::null_mut(); }
+    };
+    let len = buf.as_bytes().len();
+    let val = JS_Eval(ctx, buf.as_ptr(), len, cname.as_ptr(), JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if is_error(ctx, val) {
+        // compile/parse exception propagates to the importing module
+        return std::ptr::null_mut();
+    }
+    // JS_Eval(COMPILE_ONLY|MODULE) returns the module object; its payload is
+    // the JSModuleDef*. The module stays referenced by ctx->loaded_modules,
+    // so free only the wrapper value (same contract as quickjs-libc's
+    // js_module_loader).
+    let m = (val & ((1u64 << SHIFT) - 1)) as *mut JSModuleDef;
+    JS_FreeValue(ctx, val);
+    m
+}
+
+fn eval_module(ctx: *mut JSContext, code: &str, url: &str) -> JSValue {
+    unsafe {
+        let name = std::ffi::CString::new(url).unwrap_or_else(|_| std::ffi::CString::new("<module>").unwrap());
+        // Same NUL-sentinel contract as eval_code.
+        let buf = std::ffi::CString::new(code).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+        let len = buf.as_bytes().len();
+        // Without COMPILE_ONLY, QuickJS links the module (calling the loader
+        // for imports) and evaluates it synchronously.
+        JS_Eval(ctx, buf.as_ptr(), len, name.as_ptr(), JS_EVAL_TYPE_MODULE)
     }
 }
 
@@ -742,10 +884,21 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         if is_error(ctx, init_r) { let e = exception_string(ctx); with_state(|st| st.errors.push(format!("init: {e}"))); }
         JS_FreeValue(ctx, init_r);
 
+        // ES module support: the loader pair is registered only when a module
+        // script is present, before any evaluation (classic pages untouched).
+        if scripts.iter().any(|(_, l)| l.starts_with("module:")) {
+            JS_SetModuleLoaderFunc(rt, Some(module_normalize), Some(module_loader), std::ptr::null_mut());
+        }
+
         // script execution in document order
         for (src_text, label) in scripts {
             if std::env::var("DIXIE_DEBUG").is_ok() { eprintln!("[js] eval {} len={} code={:?}", label, src_text.len(), src_text); }
-            let r = eval_code(ctx, src_text);
+            // "module:<url>" labels an ES module entry; the remainder is the
+            // module's own URL (filename and import base).
+            let r = match label.strip_prefix("module:") {
+                Some(url) => eval_module(ctx, src_text, url),
+                None => eval_code(ctx, src_text),
+            };
             if is_error(ctx, r) {
                 let e = exception_string(ctx);
                 out.failed += 1;
@@ -820,4 +973,78 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         JS_FreeRuntime(rt);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_specifiers() {
+        assert!(is_bare_specifier("react"));
+        assert!(is_bare_specifier("lodash/merge"));
+        assert!(!is_bare_specifier("./util.js"));
+        assert!(!is_bare_specifier("../up.js"));
+        assert!(!is_bare_specifier("/root.js"));
+        assert!(!is_bare_specifier("//cdn.example.com/x.js"));
+        assert!(!is_bare_specifier("https://cdn.example.com/x.js"));
+        assert!(!is_bare_specifier("data:text/plain,x"));
+        assert!(!is_bare_specifier(""));
+        assert!(!is_bare_specifier("  "));
+    }
+
+    #[test]
+    fn module_specifier_resolution() {
+        let base = "https://example.com/a/b.js";
+        assert_eq!(resolve_module_specifier(base, "./c.js").unwrap(), "https://example.com/a/c.js");
+        assert_eq!(resolve_module_specifier(base, "../d.js").unwrap(), "https://example.com/d.js");
+        assert_eq!(resolve_module_specifier(base, "/e.js").unwrap(), "https://example.com/e.js");
+        assert_eq!(resolve_module_specifier(base, "https://cdn.x.org/f.js").unwrap(), "https://cdn.x.org/f.js");
+        let err = resolve_module_specifier(base, "react").unwrap_err();
+        assert!(err.contains("react"), "err: {err}");
+    }
+
+    #[test]
+    fn module_entry_executes() {
+        // A module entry with no imports runs without any network access and
+        // mutates the DOM like a classic script.
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let scripts = vec![
+            ("const el = document.getElementById('t'); el.textContent = 'mod ok'; export const a = 1;".to_string(),
+             "module:https://example.com/m.js".to_string()),
+        ];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.executed, 1);
+        assert_eq!(out.failed, 0);
+        assert!(doc.text_content(doc.root).contains("mod ok"), "module should run and mutate the DOM");
+    }
+
+    #[test]
+    fn module_bare_import_fails_cleanly() {
+        // "react" is a bare specifier: normalize fails before any fetch, so
+        // this is network-free and must be recorded as a clean module error.
+        let mut doc = crate::dom::parse_html("<html><body></body></html>");
+        let scripts = vec![
+            ("import R from \"react\";".to_string(), "module:https://example.com/m.js".to_string()),
+        ];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.executed, 0);
+        assert_eq!(out.failed, 1);
+        assert!(out.errors.iter().any(|e| e.contains("react")), "errors: {:?}", out.errors);
+    }
+
+    #[test]
+    fn module_relative_import_fetch_failure_is_clean() {
+        // A loopback URL is SSRF-denied by default without touching the
+        // network, so the loader's fetch failure path is exercised end to
+        // end and recorded cleanly.
+        let mut doc = crate::dom::parse_html("<html><body></body></html>");
+        let scripts = vec![
+            ("import { x } from \"./n.js\"; console.log(x);".to_string(), "module:https://127.0.0.1:9/m.js".to_string()),
+        ];
+        let out = execute(&mut doc, &scripts, "https://127.0.0.1:9/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.executed, 0);
+        assert_eq!(out.failed, 1);
+        assert!(out.errors.iter().any(|e| e.contains("could not load module")), "errors: {:?}", out.errors);
+    }
 }

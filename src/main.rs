@@ -170,6 +170,44 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Upper bound on cooperating fetch threads. Each worker keeps its own
+/// connection pool, so more workers is not automatically faster.
+const MAX_FETCH_WORKERS: usize = 4;
+
+/// Run `f` over `items` on at most `MAX_FETCH_WORKERS` scoped threads with
+/// stride assignment (worker w takes w, w + workers, ...) so each worker
+/// reuses its thread-local connection pool across its items. Results are
+/// returned in input order. Zero or one item stays on the calling thread
+/// (no spawn overhead).
+fn parallel_map<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let workers = MAX_FETCH_WORKERS.min(items.len());
+    let slots: Vec<std::sync::Mutex<Option<R>>> = (0..items.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for w in 0..workers {
+            let f = &f;
+            let slots = &slots;
+            let items: &[T] = items;
+            scope.spawn(move || {
+                let mut i = w;
+                while i < items.len() {
+                    let result = f(&items[i]);
+                    *slots[i].lock().unwrap() = Some(result);
+                    i += workers;
+                }
+            });
+        }
+    });
+    slots.into_iter().map(|slot| slot.into_inner().unwrap().expect("worker filled every slot")).collect()
+}
+
 fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, String> {
     let t_all = Instant::now();
     let mut net_log: Vec<NetEntry> = Vec::new();
@@ -211,27 +249,55 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
     let mut failed = 0usize;
 
     if !o.no_js {
-        // collect scripts in document order
-        let mut scripts: Vec<(String, String)> = Vec::new();
-        let script_nodes: Vec<usize> = doc.query_all("script", doc.root);
-        for sid in script_nodes {
+        // Collect scripts in document order first. External fetches run in
+        // parallel below, but the scripts vec handed to js::execute and the
+        // net log stay in document order (execution order is observable).
+        enum ScriptJob { Inline { code: String, module: bool }, External { url: String, src: String, module: bool } }
+        let mut jobs: Vec<ScriptJob> = Vec::new();
+        for sid in doc.query_all("script", doc.root) {
             let typ = doc.nodes[sid].attr("type").unwrap_or("").to_lowercase();
             if typ == "application/ld+json" || typ.contains("template") { continue; }
+            let is_module = typ.trim() == "module";
             if let Some(src) = doc.nodes[sid].attr("src").map(|s| s.to_string()) {
                 if typ.contains("json") { continue; }
-                let full = net::resolve(&final_url, &src);
-                let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
-                let t = Instant::now();
-                match net::fetch(&full, &sopts) {
-                    Ok(resp) => {
-                        net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms: t.elapsed().as_millis() as u64, bytes: resp.body.len() });
-                        scripts.push((resp.text_lossy(), src));
-                    }
-                    Err(e) => errors.push(format!("script fetch {src}: {e}")),
-                }
+                jobs.push(ScriptJob::External { url: net::resolve(&final_url, &src), src, module: is_module });
             } else {
                 let code = doc.raw_text(sid);
-                if !code.trim().is_empty() { scripts.push((code, "<inline>".to_string())); }
+                if !code.trim().is_empty() { jobs.push(ScriptJob::Inline { code, module: is_module }); }
+            }
+        }
+        let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+        let external: Vec<usize> = jobs.iter().enumerate().filter_map(|(i, j)| matches!(j, ScriptJob::External { .. }).then_some(i)).collect();
+        let mut fetched = parallel_map(&external, |&i| {
+            let ScriptJob::External { url, .. } = &jobs[i] else { unreachable!("external index") };
+            let t = Instant::now();
+            let result = net::fetch(url, &sopts);
+            (i, result, t.elapsed().as_millis() as u64)
+        });
+        fetched.sort_by_key(|(i, _, _)| *i); // explicit: results back in document order
+        let mut fetched = fetched.into_iter();
+        let mut scripts: Vec<(String, String)> = Vec::new();
+        let mut inline_idx = 0usize;
+        for job in &jobs {
+            match job {
+                ScriptJob::Inline { code, module } => {
+                    // js.rs convention: labels starting "module:" evaluate
+                    // as ES modules with the remainder as the module URL.
+                    let label = if *module { format!("module:{}#inline{}", final_url, inline_idx) } else { "<inline>".to_string() };
+                    inline_idx += 1;
+                    scripts.push((code.clone(), label));
+                }
+                ScriptJob::External { src, module, .. } => {
+                    let (_, result, ms) = fetched.next().expect("one fetch per external script");
+                    match result {
+                        Ok(resp) => {
+                            net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms, bytes: resp.body.len() });
+                            let label = if *module { format!("module:{}", resp.final_url) } else { src.clone() };
+                            scripts.push((resp.text_lossy(), label));
+                        }
+                        Err(e) => errors.push(format!("script fetch {src}: {e}")),
+                    }
+                }
             }
         }
         if !scripts.is_empty() || !actions.is_empty() {
@@ -257,16 +323,21 @@ fn collect_css(doc: &Doc, base_url: &str, o: &Opts, net_log: &mut Vec<NetEntry>)
         css_text.push_str(&doc.raw_text(sid));
         css_text.push('\n');
     }
-    for lid in doc.query_all("link[rel=\"stylesheet\"]", doc.root) {
-        if let Some(href) = doc.nodes[lid].attr("href").map(|s| s.to_string()) {
-            let full = net::resolve(base_url, &href);
-            let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
-            let t = Instant::now();
-            if let Ok(resp) = net::fetch(&full, &sopts) {
-                net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms: t.elapsed().as_millis() as u64, bytes: resp.body.len() });
-                css_text.push_str(&resp.text_lossy());
-                css_text.push('\n');
-            }
+    let sheets: Vec<(String, String)> = doc.query_all("link[rel=\"stylesheet\"]", doc.root).iter()
+        .filter_map(|&lid| doc.nodes[lid].attr("href").map(|href| (href.to_string(), net::resolve(base_url, href))))
+        .collect();
+    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+    let fetched = parallel_map(&sheets, |(_, full)| {
+        let t = Instant::now();
+        let result = net::fetch(full, &sopts);
+        (result, t.elapsed().as_millis() as u64)
+    });
+    // Stylesheet text and net-log entries keep document order.
+    for (result, ms) in fetched {
+        if let Ok(resp) = result {
+            net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms, bytes: resp.body.len() });
+            css_text.push_str(&resp.text_lossy());
+            css_text.push('\n');
         }
     }
     render::parse_css(&css_text, o.viewport_w)
