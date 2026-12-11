@@ -1,0 +1,258 @@
+{
+ "label": "2026-12-11-v2-rust",
+ "runsPerEngine": 3,
+ "scenarios": {
+  "https://example.com": {
+   "dixie-rust": {
+    "medianWallMs": 93,
+    "medianRssMB": 12,
+    "medianOutKB": 1.2,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 93,
+      "rssMB": 12,
+      "rc": 0,
+      "outBytes": 1255
+     },
+     {
+      "wallMs": 88,
+      "rssMB": 12,
+      "rc": 0,
+      "outBytes": 1255
+     },
+     {
+      "wallMs": 113,
+      "rssMB": 13,
+      "rc": 0,
+      "outBytes": 1255
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 114,
+    "medianRssMB": 6,
+    "medianOutKB": 0.6,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 174,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 577
+     },
+     {
+      "wallMs": 114,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 577
+     },
+     {
+      "wallMs": 89,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 577
+     }
+    ]
+   }
+  },
+  "https://mccalebhomedesigns.com": {
+   "dixie-rust": {
+    "medianWallMs": 335,
+    "medianRssMB": 15,
+    "medianOutKB": 72.4,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 409,
+      "rssMB": 15,
+      "rc": 0,
+      "outBytes": 74127
+     },
+     {
+      "wallMs": 335,
+      "rssMB": 15,
+      "rc": 0,
+      "outBytes": 74127
+     },
+     {
+      "wallMs": 326,
+      "rssMB": 15,
+      "rc": 0,
+      "outBytes": 74127
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 215,
+    "medianRssMB": 6,
+    "medianOutKB": 56.9,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 173,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 58237
+     },
+     {
+      "wallMs": 241,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 58237
+     },
+     {
+      "wallMs": 215,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 58237
+     }
+    ]
+   }
+  },
+  "https://thriveos.pro": {
+   "dixie-rust": {
+    "medianWallMs": 464,
+    "medianRssMB": 14,
+    "medianOutKB": 51.5,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 464,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 52726
+     },
+     {
+      "wallMs": 596,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 52726
+     },
+     {
+      "wallMs": 413,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 52726
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 264,
+    "medianRssMB": 6,
+    "medianOutKB": 38.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 264,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 39268
+     },
+     {
+      "wallMs": 272,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 39268
+     },
+     {
+      "wallMs": 249,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 39268
+     }
+    ]
+   }
+  },
+  "https://jobsift.app": {
+   "dixie-rust": {
+    "medianWallMs": 316,
+    "medianRssMB": 15,
+    "medianOutKB": 59.7,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 380,
+      "rssMB": 15,
+      "rc": 0,
+      "outBytes": 61105
+     },
+     {
+      "wallMs": 276,
+      "rssMB": 15,
+      "rc": 0,
+      "outBytes": 61105
+     },
+     {
+      "wallMs": 316,
+      "rssMB": 15,
+      "rc": 0,
+      "outBytes": 61105
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 115,
+    "medianRssMB": 6,
+    "medianOutKB": 50.6,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 115,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 51774
+     },
+     {
+      "wallMs": 126,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 51774
+     },
+     {
+      "wallMs": 111,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 51774
+     }
+    ]
+   }
+  }
+ },
+ "dixieRustStartup": {
+  "wallMs": 16,
+  "runs": [
+   {
+    "wallMs": 18,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 16,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 15,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 15,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   },
+   {
+    "wallMs": 16,
+    "rssMB": 1,
+    "rc": 0,
+    "outBytes": 37
+   }
+  ]
+ },
+ "budgetFailures": []
+}
