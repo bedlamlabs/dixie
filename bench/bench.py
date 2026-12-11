@@ -123,8 +123,14 @@ def main():
     results = {"label": args.label, "runsPerEngine": args.runs, "scenarios": {}}
     failures = []
 
-    # startup ceiling: dixie-rust --version wall
-    startup = run_once([args.dixie_rust, "--version"], timeout=10) if "dixie-rust" in engines else None
+    # startup ceiling: dixie-rust --version wall, median of 5 after one warmup
+    # (a single cold-cache invocation once measured 150ms vs <5ms warm).
+    startup = None
+    if "dixie-rust" in engines:
+        run_once([args.dixie_rust, "--version"], timeout=10)
+        s_runs = [run_once([args.dixie_rust, "--version"], timeout=10) for _ in range(5)]
+        s_wall = median_of(s_runs, "wallMs")
+        startup = {"wallMs": s_wall, "runs": s_runs}
     results["dixieRustStartup"] = startup
     if startup and startup["wallMs"] > 15 and not args.skip_budget:
         failures.append(f"startup {startup['wallMs']}ms > 15ms ceiling")
