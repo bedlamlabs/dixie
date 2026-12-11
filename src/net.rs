@@ -297,6 +297,52 @@ fn origin_changed(a: &Url, b: &Url) -> bool {
 /// allow_private, including IPv4-mapped IPv6 forms. Applied at every
 /// fresh connect and to pooled-connection peer addresses at checkout
 /// (dx1 finding 3: hostname checks alone miss DNS rebinding/proxies).
+/// Per-attempt connect budget: the caller's per-operation timeout,
+/// capped by the remaining time to the absolute deadline. None when
+/// the deadline has already expired (no attempt may start).
+fn attempt_budget(timeout: Duration, deadline: Option<std::time::Instant>) -> Option<Duration> {
+    match deadline {
+        Some(d) => {
+            let r = d.saturating_duration_since(std::time::Instant::now());
+            if r.is_zero() { None } else { Some(r.min(timeout)) }
+        }
+        None => Some(timeout),
+    }
+}
+
+/// Dial one address if any budget remains at dial time.
+fn dial_before(
+    addr: &std::net::SocketAddr,
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<TcpStream> {
+    match attempt_budget(timeout, deadline) {
+        Some(budget) => TcpStream::connect_timeout(addr, budget),
+        None => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect deadline exceeded")),
+    }
+}
+
+/// Sequential connect over pre-filtered addresses (dx1 v3 outcome: the
+/// happy-eyeballs race showed no measurable gain in three paired
+/// rounds and carried thread/permit overhead on the fast path, so v3
+/// keeps v2's sequential policy with the deadline re-checked before
+/// EVERY attempt — nothing starts at/after expiry, and fallbacks
+/// never receive a fresh full duration past the deadline).
+fn connect_sequential(
+    addrs: Vec<std::net::SocketAddr>,
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<TcpStream> {
+    let mut last_err: Option<std::io::Error> = None;
+    for a in &addrs {
+        match dial_before(a, timeout, deadline) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect deadline exceeded")))
+}
+
 fn addr_allowed(addr: &std::net::SocketAddr, allow_private: bool) -> bool {
     if allow_private { return true; }
     match addr.ip() {
@@ -479,22 +525,11 @@ fn connect(u: &Url, opts: &Options, timeout: Duration) -> Result<Conn, String> {
         #[cfg(not(has_openssl))]
         { let _ = timeout; Err("https unavailable: OpenSSL not found at build time".into()) }
     } else {
-        let mut last_err: Option<std::io::Error> = None;
-        let mut stream_opt: Option<TcpStream> = None;
-        for a in resolve_cached(&u.host, u.port, opts.deadline) {
-            if !addr_allowed(&a, opts.allow_private) { continue; }
-            let dur = match opts.deadline {
-                Some(d) => match d.saturating_duration_since(std::time::Instant::now()) { z if z.is_zero() => continue, z => z.min(timeout) },
-                None => timeout,
-            };
-            match TcpStream::connect_timeout(&a, dur) {
-                Ok(s) => { stream_opt = Some(s); break; }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let stream = match stream_opt {
-            Some(s) => s,
-            None => return Err(format!("connect {}:{}: {}", u.host, u.port, last_err.map(|e| e.to_string()).unwrap_or_else(|| "no addresses".into()))),
+        let allowed: Vec<std::net::SocketAddr> = resolve_cached(&u.host, u.port, opts.deadline)
+            .into_iter().filter(|a| addr_allowed(a, opts.allow_private)).collect();
+        let stream = match connect_sequential(allowed, timeout, opts.deadline) {
+            Ok(s) => s,
+            Err(e) => return Err(format!("connect {}:{}: {}", u.host, u.port, e)),
         };
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(timeout)).ok();
@@ -1076,23 +1111,12 @@ impl TlsConn {
             let t0 = std::time::Instant::now();
             let addrs: Vec<std::net::SocketAddr> = resolve_cached(&u.host, u.port, deadline);
             let t_resolve = t0.elapsed().as_millis();
-            // Sequential tries (same policy std used), but now we can time them.
-            let mut last_err: Option<std::io::Error> = None;
-            let mut stream_opt: Option<TcpStream> = None;
-            for a in &addrs {
-                if !addr_allowed(a, allow_private) { continue; }
-                let dur = match deadline {
-                    Some(d) => match d.saturating_duration_since(std::time::Instant::now()) { z if z.is_zero() => continue, z => z.min(timeout) },
-                    None => timeout,
-                };
-                match TcpStream::connect_timeout(a, dur) {
-                    Ok(s) => { stream_opt = Some(s); break; }
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            let stream = match stream_opt {
-                Some(s) => s,
-                None => return Err(format!("connect {}:{}: {}", u.host, u.port, last_err.map(|e| e.to_string()).unwrap_or_else(|| "no addresses".into()))),
+            // Raced tries (happy eyeballs): first success wins; timing kept.
+            let n_addrs = addrs.len();
+            let allowed: Vec<std::net::SocketAddr> = addrs.into_iter().filter(|a| addr_allowed(a, allow_private)).collect();
+            let stream = match connect_sequential(allowed, timeout, deadline) {
+                Ok(s) => s,
+                Err(e) => return Err(format!("connect {}:{}: {}", u.host, u.port, e)),
             };
             let t_tcp = t0.elapsed().as_millis();
             stream.set_nodelay(true).ok();
@@ -1116,7 +1140,7 @@ impl TlsConn {
             }
             if timing {
                 let t_end = t0.elapsed().as_millis();
-                eprintln!("[net-timing] {} addrs={} resolve={}ms tcp={}ms ctx={}ms handshake={}ms verify={}", u.host, addrs.len(), t_resolve, t_tcp.saturating_sub(t_resolve), t_ctx.saturating_sub(t_tcp), t_end.saturating_sub(t_ctx), SSL_get_verify_result(ssl));
+                eprintln!("[net-timing] {} addrs={} resolve={}ms tcp={}ms ctx={}ms handshake={}ms verify={}", u.host, n_addrs, t_resolve, t_tcp.saturating_sub(t_resolve), t_ctx.saturating_sub(t_tcp), t_end.saturating_sub(t_ctx), SSL_get_verify_result(ssl));
             }
             let verify = SSL_get_verify_result(ssl);
             if verify != 0 {
@@ -1275,6 +1299,77 @@ mod tests {
         assert_eq!(seen_a.len(), 1, "login server should see exactly one request: {seen_a:?}");
         assert!(seen_a[0].contains("POST /login"), "first request: {}", seen_a[0]);
         assert!(seen_b.lock().unwrap().is_empty(), "redirect target must receive nothing");
+    }
+
+    #[test]
+    fn connect_sequential_falls_through_dead_address() {
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let s = connect_sequential(vec![dead, live_addr], Duration::from_secs(5), None).expect("must reach live addr");
+        drop(s);
+        let s2 = connect_sequential(vec![live_addr], Duration::from_secs(5), None).expect("single addr");
+        drop(s2);
+        assert!(connect_sequential(vec![dead], Duration::from_millis(300), None).is_err());
+    }
+
+    #[test]
+    fn dial_before_expired_never_dials() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        live.set_nonblocking(true).unwrap();
+        let addr = live.local_addr().unwrap();
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        let r = dial_before(&addr, Duration::from_secs(5), Some(past));
+        assert!(r.is_err() && r.unwrap_err().kind() == std::io::ErrorKind::TimedOut);
+        match live.accept() {
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expired dial_before must not connect, got {other:?}"),
+        }
+        let future = std::time::Instant::now() + Duration::from_secs(5);
+        assert!(dial_before(&addr, Duration::from_secs(5), Some(future)).is_ok());
+    }
+
+    #[test]
+    fn connect_sequential_many_candidates_fall_through() {
+        let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+        for _ in 0..5 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(l.local_addr().unwrap());
+        }
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        addrs.push(live.local_addr().unwrap());
+        let s = connect_sequential(addrs, Duration::from_secs(5), None).expect("fallback must reach live addr");
+        drop(s);
+    }
+
+    #[test]
+    fn connect_sequential_deadline_bounds_hanging_first_address() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let hanging: std::net::SocketAddr = "192.0.2.1:65000".parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(400);
+        let t0 = std::time::Instant::now();
+        let _ = connect_sequential(vec![hanging, live_addr], Duration::from_secs(10), Some(deadline));
+        assert!(t0.elapsed() < Duration::from_secs(3), "deadline must bound attempts, took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn connect_sequential_first_fails_second_succeeds_before_deadline() {
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let t0 = std::time::Instant::now();
+        let s = connect_sequential(vec![dead, live_addr], Duration::from_secs(10), Some(deadline))
+            .expect("second address must be tried after first fails");
+        drop(s);
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

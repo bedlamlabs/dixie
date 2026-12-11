@@ -854,7 +854,8 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
             // Completed speculative errors go straight to the miss wave
             // (dx1 lower-priority finding): never wait on a finished
             // handle whose result is already known-bad.
-            let known = spec_results.lock().ok().and_then(|m| m.get(url).map(|(r, ms)| (r.clone(), *ms)));
+            // remove (move) not get+clone: completed results are consumed once here.
+            let known = spec_results.lock().ok().and_then(|mut m| m.remove(url));
             match known {
                 Some((Ok(resp), ms)) => {
                     spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -883,12 +884,25 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         // Wave 2: join only this URL speculative handle, reuse on Ok,
         // otherwise fall back to an ordinary fetch for that URL.
         let wait_fetched = parallel_map(&wait_urls, |url| {
-            let handle = spec_handles.lock().ok().and_then(|mut m| m.remove(url));
-            if let Some(h) = handle { let _ = h.join(); }
-            if let Ok(map) = spec_results.lock() {
-                if let Some((Ok(resp), ms)) = map.get(url) {
+            // Already-completed result? Consume without joining: a known
+            // Err goes straight to fetch instead of paying the remaining
+            // speculative thread lifetime first (dx1 perf review).
+            let known = spec_results.lock().ok().and_then(|mut m| m.remove(url));
+            match known {
+                Some((Ok(resp), ms)) => {
                     spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return (Ok(resp.clone()), *ms);
+                    return (Ok(resp), ms);
+                }
+                Some((Err(_), _)) => {}
+                None => {
+                    let handle = spec_handles.lock().ok().and_then(|mut m| m.remove(url));
+                    if let Some(h) = handle { let _ = h.join(); }
+                    if let Ok(mut map) = spec_results.lock() {
+                        if let Some((Ok(resp), ms)) = map.remove(url) {
+                            spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return (Ok(resp), ms);
+                        }
+                    }
                 }
             }
             let t = Instant::now();
@@ -900,10 +914,22 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
             resolved.insert(url, (res, ms));
         }
         // Reassemble into document order (one result per confirmed URL).
+        // Move unique entries out of the map (no body clones); clone only
+        // when the same URL appears again later in document order.
+        let mut url_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for &i in &external {
+            if let ScriptJob::External { url, .. } = &jobs[i] { *url_counts.entry(url.clone()).or_insert(0) += 1; }
+        }
         let mut fetched: Vec<(usize, Result<net::Response, String>, u64)> = Vec::with_capacity(external.len());
         for &i in &external {
             if let ScriptJob::External { url, .. } = &jobs[i] {
-                let (res, ms) = resolved.get(url).cloned().unwrap_or_else(|| (Err("script fetch missing".into()), 0));
+                let entry = url_counts.get_mut(url).map(|c| *c).unwrap_or(1);
+                let (res, ms) = if entry <= 1 {
+                    resolved.remove(url).unwrap_or_else(|| (Err("script fetch missing".into()), 0))
+                } else {
+                    if let Some(c) = url_counts.get_mut(url) { *c -= 1; }
+                    resolved.get(url).cloned().unwrap_or_else(|| (Err("script fetch missing".into()), 0))
+                };
                 fetched.push((i, res, ms));
             }
         }
