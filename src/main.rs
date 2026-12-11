@@ -1215,7 +1215,7 @@ fn page_json(loaded: &Loaded, page: &Page) -> String {
     s.push_str(&format!("  \"errors\": [{}],\n", errs.join(", ")));
     let cons: Vec<String> = loaded.console.iter().map(|c| jstr(c)).collect();
     s.push_str(&format!("  \"console\": [{}],\n", cons.join(", ")));
-    s.push_str(&format!("  \"_meta\": {{\"renderMs\": {}, \"parseMs\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"engine\": \"dixie-rust-1.0\"}}\n", loaded.render_ms, loaded.parse_ms, loaded.scripts_executed, loaded.scripts_failed));
+    s.push_str(&format!("  \"_meta\": {{\"renderMs\": {}, \"parseMs\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"engine\": \"dixie-1.0\"}}\n", loaded.render_ms, loaded.parse_ms, loaded.scripts_executed, loaded.scripts_failed));
     s.push('}');
     s
 }
@@ -1580,7 +1580,7 @@ fn run_page_command(o: &Opts) -> i32 {
         }
         "har" => {
             let entries: Vec<String> = loaded.net_log.iter().map(|e| format!("{{\"request\":{{\"method\":\"GET\",\"url\":{}}},\"response\":{{\"status\":{},\"content\":{{\"size\":{}}}}}}}", jstr(&e.url), e.status, e.bytes)).collect();
-            println!("{{\"log\":{{\"version\":\"1.2\",\"creator\":{{\"name\":\"dixie-rust\",\"version\":\"{}\"}},\"entries\":[{}]}}}}", VERSION, entries.join(","));
+            println!("{{\"log\":{{\"version\":\"1.2\",\"creator\":{{\"name\":\"dixie\",\"version\":\"{}\"}},\"entries\":[{}]}}}}", VERSION, entries.join(","));
             0
         }
         "meta" => {
