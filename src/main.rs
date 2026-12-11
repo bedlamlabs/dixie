@@ -941,7 +941,11 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         let module_entries: Vec<(String, String)> = scripts.iter()
             .filter_map(|(code, label)| label.strip_prefix("module:").map(|u| (u.to_string(), code.clone())))
             .collect();
-        if !module_entries.is_empty() {
+        // Release gate (dx1 round-5): authenticated pages skip speculative
+        // module prefetch entirely — imports load on demand through the
+        // loader's ordinary serial path instead. Unauthenticated pages
+        // keep the bounded prefetch (performance policy separate).
+        if !module_entries.is_empty() && resolved_auth.is_empty() {
             let t_pre = Instant::now();
             let prefetched = prefetch_modules(&module_entries, o, &resolved_auth, &mut net_log);
             if phase_timing { eprintln!("[timing] module_prefetch={}ms ({} entries, {} modules)", t_pre.elapsed().as_millis(), module_entries.len(), prefetched.len()); }

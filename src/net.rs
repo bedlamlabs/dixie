@@ -218,9 +218,13 @@ fn glob_match(pat: &str, text: &str) -> bool {
 }
 
 fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
-    // Socket timeouts derive from the remaining absolute deadline when
-    // one is set, so blocking ops entered near expiry cannot outlive it
-    // by a full per-operation timeout (dx1 round-4 finding 2).
+    // Socket timeouts are sampled ONCE per fetch from the remaining
+    // deadline: a blocking read/write entered just before expiry can
+    // therefore continue until that sampled interval elapses (bounded
+    // by min(configured timeout, remaining-at-fetch-start)). The
+    // absolute deadline is enforced at operation boundaries — connect
+    // attempts, header loop, BodyReader fills, DNS wait — not as a
+    // hard preemption of an in-flight blocking call (dx1 round-5).
     let timeout = {
         let base = Duration::from_millis(if opts.timeout_ms == 0 { 15_000 } else { opts.timeout_ms });
         match opts.deadline {
@@ -790,12 +794,9 @@ fn finalize(raw: RawResponse, opts: &Options) -> Result<Response, String> {
             // decoded length afterwards so later/concurrent responses
             // see the true decoded consumption (dx1 round-4 finding 1).
             // Without a budget, the absolute MAX_BODY_BYTES cap applies.
-            let cap = match &opts.byte_budget {
-                Some(b) => b.load(std::sync::atomic::Ordering::SeqCst).min(MAX_BODY_BYTES),
-                None => MAX_BODY_BYTES,
-            };
-            let decoded = gunzip(&body, cap)?;
-            if let Some(b) = &opts.byte_budget { let _ = charge_byte_budget(b, decoded.len()); }
+            // gunzip debits each produced chunk from the shared budget
+            // before appending (strict cap); cap is the absolute backstop.
+            let decoded = gunzip(&body, MAX_BODY_BYTES, opts.byte_budget.as_deref())?;
             body = decoded;
         }
         #[cfg(not(has_zlib))]
@@ -908,7 +909,7 @@ fn wrap_gunzip_hook(hook: std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>) -> std::s
 }
 
 #[cfg(has_zlib)]
-fn gunzip(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+fn gunzip(data: &[u8], cap: usize, budget: Option<&std::sync::atomic::AtomicUsize>) -> Result<Vec<u8>, String> {
     // zlib FFI inflate with gzip window bits (31 = 16 + 15)
     unsafe {
         let mut zs: ZStream = std::mem::zeroed();
@@ -924,8 +925,19 @@ fn gunzip(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
             zs.avail_out = chunk.len() as u32;
             let r = inflate(&mut zs, 0);
             let produced = chunk.len() - zs.avail_out as usize;
-            // Bound decoded bytes BEFORE appending (dx1 round-4):
-            // gzip expansion must not materialize past the cap.
+            // Strict shared decoded bound (dx1 round-5): debit each
+            // produced chunk atomically BEFORE appending; a failed
+            // debit aborts inflation. Concurrent workers therefore
+            // cannot each materialize up to a shared cap — total
+            // decoded bytes appended never exceed the budget.
+            if produced > 0 {
+                if let Some(b) = budget {
+                    if !charge_byte_budget(b, produced) {
+                        inflateEnd(&mut zs);
+                        return Err("decoded byte budget exceeded".into());
+                    }
+                }
+            }
             if out.len() + produced > cap {
                 inflateEnd(&mut zs);
                 return Err(format!("decoded body exceeds cap: {} + {} > {cap}", out.len(), produced));
@@ -1292,10 +1304,17 @@ mod tests {
     fn gunzip_cap_bounds_before_append() {
         // gzip("hello world " x100) = 1200 bytes decoded, 43 compressed.
         let gz: [u8; 43] = [31, 139, 8, 0, 0, 0, 0, 0, 0, 19, 203, 72, 205, 201, 201, 87, 40, 207, 47, 202, 73, 81, 200, 24, 101, 143, 178, 71, 217, 163, 236, 65, 204, 6, 0, 23, 31, 177, 255, 176, 4, 0, 0];
-        let out = gunzip(&gz, 4096).unwrap();
+        let out = gunzip(&gz, 4096, None).unwrap();
         assert_eq!(out.len(), 1200);
-        assert!(gunzip(&gz, 100).is_err(), "cap below decoded size must fail without materializing");
-        assert!(gunzip(&gz, 1200).is_ok());
+        assert!(gunzip(&gz, 100, None).is_err(), "cap below decoded size must fail without materializing");
+        assert!(gunzip(&gz, 1200, None).is_ok());
+        // Strict shared debit: insufficient budget aborts, sufficient
+        // budget is debited exactly the decoded length.
+        let b = std::sync::atomic::AtomicUsize::new(100);
+        assert!(gunzip(&gz, MAX_BODY_BYTES, Some(&b)).is_err());
+        let b2 = std::sync::atomic::AtomicUsize::new(5000);
+        assert!(gunzip(&gz, MAX_BODY_BYTES, Some(&b2)).is_ok());
+        assert_eq!(b2.load(std::sync::atomic::Ordering::SeqCst), 5000 - 1200);
     }
 
     #[test]
