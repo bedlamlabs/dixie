@@ -208,6 +208,89 @@ where
     slots.into_iter().map(|slot| slot.into_inner().unwrap().expect("worker filled every slot")).collect()
 }
 
+/// Extract relative/absolute import specifiers from module code.
+/// Heuristic scanner for prefetch only (speculative fetches are
+/// SSRF-checked in net::fetch; false positives just waste a fetch,
+/// false negatives fall back to the loader's serial fetch at eval).
+fn module_specifiers(code: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let b: Vec<char> = code.chars().collect();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == '\'' || c == '"' {
+            let start = i;
+            let q = c;
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != q {
+                if b[i] == '\\' && i + 1 < b.len() { i += 1; }
+                s.push(b[i]);
+                i += 1;
+            }
+            // context before the quote: look back up to 40 chars
+            let from = start.saturating_sub(40);
+            let before: String = b[from..start].iter().collect::<String>().to_lowercase();
+            let before_t = before.trim_end();
+            let is_import_ctx = before_t.ends_with("from") || before_t.ends_with("import") || before_t.ends_with("import(");
+            let looks_path = s.starts_with("./") || s.starts_with("../") || s.starts_with('/') || s.contains("://");
+            if is_import_ctx && looks_path && !out.contains(&s) {
+                out.push(s);
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// BFS-prefetch module dependencies (depth <= 3) in parallel and return
+/// (url, code) pairs for js::prime_module_cache. Primed under both the
+/// requested URL and the post-redirect final URL when they differ.
+/// Failures are silent — the loader surfaces a clean error at eval.
+fn prefetch_modules(entries: &[(String, String)], o: &Opts, net_log: &mut Vec<NetEntry>) -> Vec<(String, String)> {
+    use std::collections::HashSet;
+    let mut primed: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut level: Vec<(String, String)> = Vec::new(); // (referrer url, code)
+    for (url, code) in entries { level.push((url.clone(), code.clone())); }
+    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+    for _depth in 0..3 {
+        let mut urls: Vec<String> = Vec::new();
+        for (referrer, code) in &level {
+            for spec in module_specifiers(code) {
+                let full = net::resolve(referrer, &spec);
+                if seen.insert(full.clone()) { urls.push(full); }
+            }
+        }
+        if urls.is_empty() { break; }
+        let fetched = parallel_map(&urls, |u| {
+            let t = Instant::now();
+            let r = net::fetch(u, &sopts);
+            (r, t.elapsed().as_millis() as u64)
+        });
+        let mut next_level: Vec<(String, String)> = Vec::new();
+        for (url, (result, ms)) in urls.into_iter().zip(fetched) {
+            if let Ok(resp) = result {
+                net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms, bytes: resp.body.len() });
+                if (200..300).contains(&resp.status) {
+                    let code = resp.text_lossy();
+                    primed.push((url.clone(), code.clone()));
+                    if resp.final_url != url {
+                        seen.insert(resp.final_url.clone());
+                        primed.push((resp.final_url.clone(), code.clone()));
+                    }
+                    next_level.push((resp.final_url.clone(), code));
+                }
+            }
+        }
+        level = next_level;
+        if level.is_empty() { break; }
+    }
+    primed
+}
+
 fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, String> {
     let t_all = Instant::now();
     let mut net_log: Vec<NetEntry> = Vec::new();
@@ -299,6 +382,16 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
                     }
                 }
             }
+        }
+        // Parallel module prefetch: dependency chunks otherwise fetch
+        // serially inside JS eval (loader callbacks). BFS depth<=3 over
+        // statically scanned import specifiers, primed into js.rs cache.
+        let module_entries: Vec<(String, String)> = scripts.iter()
+            .filter_map(|(code, label)| label.strip_prefix("module:").map(|u| (u.to_string(), code.clone())))
+            .collect();
+        if !module_entries.is_empty() {
+            let prefetched = prefetch_modules(&module_entries, o, &mut net_log);
+            if !prefetched.is_empty() { js::prime_module_cache(prefetched); }
         }
         if !scripts.is_empty() || !actions.is_empty() {
             let jopts = js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions };

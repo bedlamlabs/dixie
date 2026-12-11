@@ -346,26 +346,53 @@ unsafe extern "C" fn module_normalize(ctx: *mut JSContext, module_base_name: *co
     }
 }
 
+/// Module code prefetched in parallel by main.rs before eval (parent
+/// integration of d1's milestone-3 brief). The loader consults this
+/// cache before any network fetch; entries are consumed on use and the
+/// cache is cleared at execute() teardown.
+thread_local! {
+    static MODULE_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+pub fn prime_module_cache(entries: Vec<(String, String)>) {
+    MODULE_CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        for (k, v) in entries { m.insert(k, v); }
+    });
+}
+
+fn module_cache_take(name: &str) -> Option<String> {
+    MODULE_CACHE.try_with(|c| c.borrow_mut().remove(name)).ok().flatten()
+}
+
 unsafe extern "C" fn module_loader(ctx: *mut JSContext, module_name: *const c_char, _opaque: *mut c_void) -> *mut JSModuleDef {
     let name = cstr_to_string(module_name);
-    // page fetch options: remaining deadline budget; SSRF policy from PageState
-    let (allow_private, remaining_ms) = STATE.try_with(|s| {
-        let b = s.borrow();
-        b.as_ref().map(|st| (st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)).unwrap_or((false, 0))
-    }).unwrap_or((false, 0));
-    let opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
-    let resp = match net::fetch(&name, &opts) {
-        Ok(r) => r,
-        Err(e) => {
-            throw_reference_error(ctx, &format!("could not load module '{name}': {e}"));
-            return std::ptr::null_mut();
+    // Prefetch cache first: main.rs fetched this dependency in parallel
+    // before eval, so serial eval-time network fetches are avoided.
+    let cached = module_cache_take(&name);
+    let body = match cached {
+        Some(b) => b,
+        None => {
+            // page fetch options: remaining deadline budget; SSRF policy from PageState
+            let (allow_private, remaining_ms) = STATE.try_with(|s| {
+                let b = s.borrow();
+                b.as_ref().map(|st| (st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)).unwrap_or((false, 0))
+            }).unwrap_or((false, 0));
+            let opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+            let resp = match net::fetch(&name, &opts) {
+                Ok(r) => r,
+                Err(e) => {
+                    throw_reference_error(ctx, &format!("could not load module '{name}': {e}"));
+                    return std::ptr::null_mut();
+                }
+            };
+            if !(200..300).contains(&resp.status) {
+                throw_reference_error(ctx, &format!("could not load module '{name}': HTTP {}", resp.status));
+                return std::ptr::null_mut();
+            }
+            resp.text_lossy()
         }
     };
-    if !(200..300).contains(&resp.status) {
-        throw_reference_error(ctx, &format!("could not load module '{name}': HTTP {}", resp.status));
-        return std::ptr::null_mut();
-    }
-    let body = resp.text_lossy();
     let cname = match std::ffi::CString::new(name.clone()) {
         Ok(c) => c,
         Err(_) => { throw_reference_error(ctx, &format!("module URL contains NUL: '{name}'")); return std::ptr::null_mut(); }
@@ -1264,7 +1291,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
 
         // ES module support: the loader pair is registered only when a module
         // script is present, before any evaluation (classic pages untouched).
-        if scripts.iter().any(|(_, l)| l.starts_with("module:")) {
+        let cache_primed = MODULE_CACHE.try_with(|c| !c.borrow().is_empty()).unwrap_or(false);
+        if scripts.iter().any(|(_, l)| l.starts_with("module:")) || cache_primed {
             JS_SetModuleLoaderFunc(rt, Some(module_normalize), Some(module_loader), std::ptr::null_mut());
         }
 
@@ -1367,6 +1395,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         for v in stored { JS_FreeValue(ctx, v); }
 
         STATE.with(|s| { *s.borrow_mut() = None; });
+        MODULE_CACHE.with(|c| c.borrow_mut().clear());
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
     }
