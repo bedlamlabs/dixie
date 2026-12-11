@@ -10,7 +10,7 @@
 use crate::dom::{Doc, Kind};
 use crate::net;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,8 @@ extern "C" {
     fn JS_NewAtom(ctx: *mut JSContext, str: *const c_char) -> u32;
     fn JS_SetInterruptHandler(rt: *mut JSRuntime, cb: Option<JSInterruptHandler>, opaque: *mut c_void);
     fn JS_ExecutePendingJob(rt: *mut JSRuntime, pctx: *mut *mut JSContext) -> c_int;
+    fn JS_GetRuntime(ctx: *mut JSContext) -> *mut JSRuntime;
+    fn JS_NewArray(ctx: *mut JSContext) -> JSValue;
     fn JS_SetModuleLoaderFunc(rt: *mut JSRuntime, module_normalize: Option<JSModuleNormalizeFunc>, module_loader: Option<JSModuleLoaderFunc>, opaque: *mut c_void);
     fn JS_ThrowReferenceError(ctx: *mut JSContext, fmt: *const c_char, ...) -> JSValue;
     fn js_malloc(ctx: *mut JSContext, size: usize) -> *mut c_void;
@@ -103,6 +105,146 @@ fn to_string(ctx: *mut JSContext, v: JSValue) -> String {
 
 fn new_string(ctx: *mut JSContext, s: &str) -> JSValue {
     unsafe { JS_NewStringLen(ctx, s.as_ptr() as *const c_char, s.len()) }
+}
+
+// ---------- Dynamically injected scripts ----------
+//
+// Scripts inserted by page JS (appendChild into a connected tree, or an
+// innerHTML set) execute the way main.rs's collection step would have:
+// inline code evaluates directly; src is fetched via crate::net (SSRF checks
+// and allow_private apply; the timeout comes from the page's remaining
+// deadline budget) and the body is evaluated; type="module" goes through the
+// module path (label = resolved src URL for external modules so they dedupe
+// with imports, module:<doc url>#injected<N> for inline ones). Executed
+// scripts are marked data-dixie-executed="1" so no round re-runs them, and
+// scripts present before JS started (pre_scripts) never re-run at all.
+// Rust-internal DOM writes (set_text, parser, collection) trigger nothing.
+//
+// The sweep is reentrancy-guarded: mutations made from inside an executing
+// injected script don't recurse; the round loop rescans instead, so scripts
+// injected by injected scripts also run, capped at 20 rounds — an exceeding
+// loop records an error entry instead of spinning forever.
+
+fn script_type_allowed(typ: &str) -> bool {
+    // same filter rules as main.rs's collection step
+    !(typ == "application/ld+json" || typ.contains("template") || typ.contains("json"))
+}
+
+fn chain_connected(doc: &Doc, from: usize) -> bool {
+    let mut cur = Some(from);
+    while let Some(a) = cur {
+        if a == doc.root { return true; }
+        cur = doc.nodes[a].parent;
+    }
+    false
+}
+
+// Live = connected, excluding engine artifacts sitting directly under the
+// Document node: document.createElement parents new elements to the doc root
+// until the page actually inserts them, and uninserted scripts must not run.
+fn script_is_live(doc: &Doc, id: usize) -> bool {
+    match doc.nodes[id].parent {
+        Some(p) if p != doc.root => chain_connected(doc, p),
+        _ => false,
+    }
+}
+
+fn subtree_has_script(doc: &Doc, id: usize) -> bool {
+    doc.walk(id).iter().any(|&n| doc.nodes[n].kind == Kind::Element && doc.nodes[n].tag == "script")
+}
+
+unsafe fn execute_injected_script(ctx: *mut JSContext, id: usize) {
+    // mark first: reentrant innerHTML writes during eval must not re-run this node
+    let (code, src, typ) = with_state(|st| {
+        let doc = st.doc_mut();
+        doc.nodes[id].set_attr("data-dixie-executed", "1");
+        let src = doc.nodes[id].attr("src").map(|s| s.to_string());
+        let typ = doc.nodes[id].attr("type").unwrap_or("").to_lowercase();
+        let code = doc.raw_text(id);
+        (code, src, typ)
+    });
+    let has_src = src.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let code = if has_src {
+        let (base, allow_private, remaining_ms) = with_state(|st| {
+            (st.base_url.clone(), st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)
+        });
+        let full = net::resolve(&base, src.as_deref().unwrap_or(""));
+        let opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+        match net::fetch(&full, &opts) {
+            Ok(resp) => resp.text_lossy(),
+            Err(e) => {
+                with_state(|st| {
+                    st.inj_failed += 1;
+                    st.errors.push(format!("injected script fetch {}: {e}", src.as_deref().unwrap_or("")));
+                });
+                return;
+            }
+        }
+    } else {
+        code
+    };
+    // mirrors main.rs's empty-inline skip
+    if code.trim().is_empty() { return; }
+    let is_module = typ == "module";
+    let label = if is_module {
+        if has_src {
+            // real URL: dedupes with imports of the same module
+            with_state(|st| net::resolve(&st.base_url.clone(), src.as_deref().unwrap_or("")))
+        } else {
+            with_state(|st| {
+                st.inj_label += 1;
+                format!("module:{}#injected{}", st.base_url.clone(), st.inj_label)
+            })
+        }
+    } else {
+        match src.as_deref() {
+            Some(s) if !s.trim().is_empty() => s.to_string(),
+            _ => "<injected>".to_string(),
+        }
+    };
+    let r = if is_module { eval_module(ctx, &code, &label) } else { eval_code(ctx, &code) };
+    if is_error(ctx, r) {
+        let e = exception_string(ctx);
+        with_state(|st| {
+            st.inj_failed += 1;
+            st.errors.push(format!("{label}: {e}"));
+        });
+    } else {
+        with_state(|st| st.inj_executed += 1);
+    }
+    JS_FreeValue(ctx, r);
+    let rt = JS_GetRuntime(ctx);
+    let mut pctx: *mut JSContext = ctx;
+    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+}
+
+// Scan the whole document (document order) for unexecuted live scripts that
+// JS inserted, and run them. Cheap pre-filtering happens at the mutation
+// hooks; this is only called when an insertion actually carried a script.
+unsafe fn sweep_injected_scripts(ctx: *mut JSContext) {
+    if with_state(|st| st.in_sweep) { return; }
+    with_state(|st| st.in_sweep = true);
+    let mut round = 0u32;
+    loop {
+        if with_state(|st| Instant::now() > st.deadline) { break; }
+        let cands: Vec<usize> = with_state(|st| {
+            let doc = st.doc();
+            doc.query_all("script", doc.root).into_iter().filter(|&id| {
+                !st.pre_scripts.contains(&id)
+                    && doc.nodes[id].attr("data-dixie-executed").is_none()
+                    && script_is_live(doc, id)
+                    && script_type_allowed(&doc.nodes[id].attr("type").unwrap_or("").to_lowercase())
+            }).collect()
+        });
+        if cands.is_empty() { break; }
+        round += 1;
+        if round > 20 {
+            with_state(|st| st.errors.push(format!("injected script loop exceeded 20 rounds; {} script(s) left unexecuted", cands.len())));
+            break;
+        }
+        for id in cands { execute_injected_script(ctx, id); }
+    }
+    with_state(|st| st.in_sweep = false);
 }
 
 fn eval_code(ctx: *mut JSContext, code: &str) -> JSValue {
@@ -274,6 +416,13 @@ pub struct PageState {
     deadline: Instant,
     allow_private: bool,
     element_class: u32,
+    // scripts present before JS started: main.rs's collection step already owns
+    // their execution, so the injection sweep must never re-run them
+    pre_scripts: HashSet<usize>,
+    in_sweep: bool,
+    inj_executed: usize,
+    inj_failed: usize,
+    inj_label: usize,
 }
 
 impl PageState {
@@ -406,6 +555,12 @@ unsafe extern "C" fn set_inner_html(ctx: *mut JSContext, this: JSValue, val: JSV
                 }
             }
         });
+        // JS-driven innerHTML into a connected tree may have parsed scripts
+        let carries_script = with_state(|st| {
+            let doc = st.doc();
+            chain_connected(doc, id) && subtree_has_script(doc, id)
+        });
+        if carries_script { sweep_injected_scripts(ctx); }
     }
     UNDEFINED
 }
@@ -454,6 +609,26 @@ unsafe extern "C" fn set_id_prop(ctx: *mut JSContext, this: JSValue, val: JSValu
     if let Some(id) = node_opaque(ctx, this, 0, std::ptr::null()) { let t = to_string(ctx, val); with_state(|st| st.doc_mut().nodes[id].set_attr("id", &t)); }
     UNDEFINED
 }
+unsafe extern "C" fn get_attr_string(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue, name: &str) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => { let v = with_state(|st| st.doc().nodes[id].attr(name).unwrap_or("").to_string()); new_string(ctx, &v) }
+        None => UNDEFINED,
+    }
+}
+unsafe extern "C" fn get_src(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    get_attr_string(ctx, this, 0, std::ptr::null(), "src")
+}
+unsafe extern "C" fn set_src(ctx: *mut JSContext, this: JSValue, val: JSValue) -> JSValue {
+    if let Some(id) = node_opaque(ctx, this, 0, std::ptr::null()) { let v = to_string(ctx, val); with_state(|st| st.doc_mut().nodes[id].set_attr("src", &v)); }
+    UNDEFINED
+}
+unsafe extern "C" fn get_type_attr(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    get_attr_string(ctx, this, 0, std::ptr::null(), "type")
+}
+unsafe extern "C" fn set_type_attr(ctx: *mut JSContext, this: JSValue, val: JSValue) -> JSValue {
+    if let Some(id) = node_opaque(ctx, this, 0, std::ptr::null()) { let v = to_string(ctx, val); with_state(|st| st.doc_mut().nodes[id].set_attr("type", &v)); }
+    UNDEFINED
+}
 unsafe extern "C" fn get_children(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
     match node_opaque(ctx, this, 0, std::ptr::null()) {
         Some(id) => {
@@ -473,6 +648,10 @@ unsafe fn make_element(ctx: *mut JSContext, node_id: usize) -> JSValue {
     define_getset(ctx, obj, "innerHTML", get_inner_html, Some(set_inner_html));
     define_getset(ctx, obj, "className", get_class_name, Some(set_class_name));
     define_getset(ctx, obj, "id", get_id_prop, Some(set_id_prop));
+    // src/type as attribute-backed properties: injection-heavy pages do
+    // `script.src = url` / `script.type = "module"` instead of setAttribute
+    define_getset(ctx, obj, "src", get_src, Some(set_src));
+    define_getset(ctx, obj, "type", get_type_attr, Some(set_type_attr));
     define_getset(ctx, obj, "children", get_children, None);
     set_fn(ctx, obj, "getAttribute", elem_get_attr, 1);
     set_fn(ctx, obj, "setAttribute", elem_set_attr, 2);
@@ -487,13 +666,13 @@ unsafe fn make_element(ctx: *mut JSContext, node_id: usize) -> JSValue {
 }
 
 unsafe fn make_array(ctx: *mut JSContext, ids: &[usize]) -> JSValue {
-    let arr = JS_NewObject(ctx);
+    // Real arrays (not plain objects) so page JS can call .forEach/.map/...
+    // directly on querySelectorAll/getElementsByTagName results.
+    let arr = JS_NewArray(ctx);
     for (i, &id) in ids.iter().enumerate() {
         let el = make_element(ctx, id);
         JS_SetPropertyUint32(ctx, arr, i as u32, el);
     }
-    let len_name = std::ffi::CString::new("length").unwrap();
-    JS_SetPropertyStr(ctx, arr, len_name.as_ptr(), new_int(ids.len() as i32));
     arr
 }
 
@@ -521,7 +700,13 @@ unsafe extern "C" fn elem_set_attr(ctx: *mut JSContext, this: JSValue, argc: c_i
 unsafe extern "C" fn elem_append_child(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
     if argc >= 1 {
         if let (Some(parent), Some(child)) = (node_opaque(ctx, this, argc, argv), node_opaque(ctx, *argv, argc, argv)) {
-            with_state(|st| st.doc_mut().append_child(child, parent));
+            let carries_script = with_state(|st| {
+                st.doc_mut().append_child(child, parent);
+                // JS-driven insertion into a connected tree may carry scripts
+                let doc = st.doc();
+                chain_connected(doc, parent) && subtree_has_script(doc, child)
+            });
+            if carries_script { sweep_injected_scripts(ctx); }
         }
     }
     UNDEFINED
@@ -594,6 +779,17 @@ fn dispatch_click(ctx: *mut JSContext, id: usize) {
     }
 }
 
+unsafe extern "C" fn noop_listener_fn(_ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    // window/document addEventListener/removeEventListener: accepted, not
+    // dispatched (clicks on elements still work through elem listeners)
+    UNDEFINED
+}
+unsafe extern "C" fn doc_get_head(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match with_state(|st| st.doc().find_first("head")) {
+        Some(id) => make_element(ctx, id),
+        None => UNDEFINED,
+    }
+}
 unsafe extern "C" fn console_log(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
     let mut parts = Vec::new();
     for i in 0..argc {
@@ -811,6 +1007,9 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         ELEMENT_CLASS_ID = class_id;
 
         let deadline = Instant::now() + Duration::from_millis(opts.timeout_ms.max(1));
+        // scripts already in the document belong to main.rs's collection step;
+        // the injection sweep must only ever run scripts JS creates afterwards
+        let pre_scripts: HashSet<usize> = doc.query_all("script", doc.root).into_iter().collect();
         STATE.with(|s| {
             *s.borrow_mut() = Some(Box::new(PageState {
                 doc: doc as *mut Doc,
@@ -824,6 +1023,11 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 deadline,
                 allow_private: opts.allow_private,
                 element_class: class_id,
+                pre_scripts,
+                in_sweep: false,
+                inj_executed: 0,
+                inj_failed: 0,
+                inj_label: 0,
             }));
         });
         JS_SetInterruptHandler(rt, Some(interrupt), std::ptr::null_mut());
@@ -846,6 +1050,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         set_fn(ctx, global, "__storeSet", store_set, 2);
         set_fn(ctx, global, "__storeRemove", store_remove, 1);
         set_fn(ctx, global, "matchMedia", match_media_fn, 1);
+        set_fn(ctx, global, "addEventListener", noop_listener_fn, 2);
+        set_fn(ctx, global, "removeEventListener", noop_listener_fn, 2);
         set_fn(ctx, global, "getComputedStyle", computed_style_fn, 1);
         // navigator / location
         let nav = JS_NewObject(ctx);
@@ -865,6 +1071,9 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         // document
         let document = JS_NewObject(ctx);
         set_fn(ctx, document, "getElementById", doc_get_by_id, 1);
+        set_fn(ctx, document, "addEventListener", noop_listener_fn, 2);
+        set_fn(ctx, document, "removeEventListener", noop_listener_fn, 2);
+        define_getset(ctx, document, "head", doc_get_head, None);
         set_fn(ctx, document, "querySelectorAll", doc_query_all, 1);
         set_fn(ctx, document, "querySelector", doc_query_one, 1);
         set_fn(ctx, document, "createElement", doc_create_element, 1);
@@ -944,16 +1153,19 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
             }
         }
 
-        let (console, errors, nav) = STATE.with(|s| {
+        let (console, errors, nav, inj_executed, inj_failed) = STATE.with(|s| {
             let b = s.borrow_mut();
             match b.as_ref() {
-                Some(st) => (st.console.clone(), st.errors.iter().filter(|e| !e.is_empty()).cloned().collect::<Vec<_>>(), st.nav.clone()),
-                None => (vec![], vec![], None),
+                Some(st) => (st.console.clone(), st.errors.iter().filter(|e| !e.is_empty()).cloned().collect::<Vec<_>>(), st.nav.clone(), st.inj_executed, st.inj_failed),
+                None => (vec![], vec![], None, 0, 0),
             }
         });
         out.console = console;
         out.errors = errors;
         out.nav = nav;
+        // injected-script execution counts toward the same totals as collected scripts
+        out.executed += inj_executed;
+        out.failed += inj_failed;
 
         // release stored listener/timer refs before context teardown
         let stored: Vec<JSValue> = STATE.with(|s| {
@@ -1046,5 +1258,65 @@ mod tests {
         assert_eq!(out.executed, 0);
         assert_eq!(out.failed, 1);
         assert!(out.errors.iter().any(|e| e.contains("could not load module")), "errors: {:?}", out.errors);
+    }
+
+    #[test]
+    fn injected_append_child_executes() {
+        // A script appended into the live tree by JS runs and mutates the DOM.
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
+        let code = "var s=document.createElement('script'); s.textContent=\"document.getElementById('t').textContent='injected ok';\"; document.body.appendChild(s);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.failed, 0);
+        assert_eq!(out.executed, 2, "main script + injected script");
+        assert!(doc.text_content(doc.root).contains("injected ok"), "injected script should mutate the DOM");
+    }
+
+    #[test]
+    fn injected_inner_html_executes() {
+        // innerHTML parsing a <script> into a connected node executes it.
+        let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body></body></html>");
+        let code = "var d=document.createElement('div'); document.body.appendChild(d); d.innerHTML=\"<script>document.title='inj ok';</script>\";";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.failed, 0);
+        assert_eq!(out.executed, 2, "main script + injected script");
+        assert_eq!(doc.title(), "inj ok");
+    }
+
+    #[test]
+    fn injected_external_src_ssrf_denied_cleanly() {
+        // A loopback src is SSRF-denied before any connection: recorded as a
+        // clean error, no crash, and the main script still counts.
+        let mut doc = crate::dom::parse_html("<html><body></body></html>");
+        let code = "var s=document.createElement('script'); s.src='https://127.0.0.1:9/x.js'; document.body.appendChild(s);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.executed, 1, "only the main script");
+        assert_eq!(out.failed, 1, "injected fetch failure counted");
+        assert!(out.errors.iter().any(|e| e.contains("injected script fetch") && e.contains("SSRF_BLOCKED")), "errors: {:?}", out.errors);
+    }
+
+    #[test]
+    fn injected_ldjson_script_does_not_execute() {
+        // Same filter rules as main.rs's collection step: ld+json never runs.
+        let mut doc = crate::dom::parse_html("<html><body></body></html>");
+        let code = "var s=document.createElement('script'); s.setAttribute('type','application/ld+json'); s.textContent='throw new Error(\"ldjson ran\")'; document.body.appendChild(s);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.executed, 1, "main script only");
+        assert_eq!(out.failed, 0);
+        assert!(out.errors.iter().all(|e| !e.contains("ldjson ran")), "errors: {:?}", out.errors);
+    }
+
+    #[test]
+    fn injected_script_loop_hits_cap() {
+        // Each injected script appends another: the sweep must terminate at
+        // the 20-round cap and record an error entry instead of spinning.
+        let mut doc = crate::dom::parse_html("<html><body></body></html>");
+        let code = "globalThis.C = \"var s=document.createElement('script'); s.textContent=globalThis.C; document.body.appendChild(s);\"; var s=document.createElement('script'); s.textContent=globalThis.C; document.body.appendChild(s);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert!(out.errors.iter().any(|e| e.contains("exceeded 20 rounds")), "errors: {:?}", out.errors);
     }
 }
