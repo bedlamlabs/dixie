@@ -218,7 +218,17 @@ fn glob_match(pat: &str, text: &str) -> bool {
 }
 
 fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
-    let timeout = Duration::from_millis(if opts.timeout_ms == 0 { 15_000 } else { opts.timeout_ms });
+    // Socket timeouts derive from the remaining absolute deadline when
+    // one is set, so blocking ops entered near expiry cannot outlive it
+    // by a full per-operation timeout (dx1 round-4 finding 2).
+    let timeout = {
+        let base = Duration::from_millis(if opts.timeout_ms == 0 { 15_000 } else { opts.timeout_ms });
+        match opts.deadline {
+            Some(d) => base.min(d.saturating_duration_since(std::time::Instant::now())),
+            None => base,
+        }
+    };
+    if timeout.is_zero() { return Err("deadline exceeded".into()); }
     let request = build_request(u, opts);
 
     // Reuse an idle connection for this origin when one is pooled. A stale
@@ -229,7 +239,7 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
         match send_and_read(&mut conn, &request, opts.chunk_hook.clone(), opts.deadline, opts.byte_budget.clone()) {
             Ok((raw, clean)) => {
                 recycle(u, conn, &raw, clean);
-                return finalize(raw);
+                return finalize(raw, opts);
             }
             // Retry on a fresh connection only when replay is provably
             // safe: nothing was written, or the method is GET/HEAD. A
@@ -242,7 +252,7 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
     let mut conn = connect(u, opts, timeout)?;
     let (raw, clean) = send_and_read(&mut conn, &request, opts.chunk_hook.clone(), opts.deadline, opts.byte_budget.clone()).map_err(|e| e.message)?;
     recycle(u, conn, &raw, clean);
-    finalize(raw)
+    finalize(raw, opts)
 }
 
 fn build_request(u: &Url, opts: &Options) -> Vec<u8> {
@@ -386,7 +396,7 @@ fn recycle(u: &Url, conn: Conn, raw: &RawResponse, clean_boundary: bool) {
 static DNS_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (Vec<std::net::SocketAddr>, std::time::Instant)>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-fn resolve_cached(host: &str, port: u16) -> Vec<std::net::SocketAddr> {
+fn resolve_cached(host: &str, port: u16, deadline: Option<std::time::Instant>) -> Vec<std::net::SocketAddr> {
     use std::net::ToSocketAddrs as _;
     let key = format!("{host}:{port}");
     if let Ok(cache) = DNS_CACHE.lock() {
@@ -394,7 +404,24 @@ fn resolve_cached(host: &str, port: u16) -> Vec<std::net::SocketAddr> {
             if at.elapsed() < Duration::from_secs(60) { return addrs.clone(); }
         }
     }
-    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs().map(|i| i.collect()).unwrap_or_default();
+    // DNS is a blocking OS call with no timeout knob: when an absolute
+    // deadline applies, resolve on a helper thread and abandon on
+    // timeout (the detached thread finishes whenever the OS answers;
+    // the fetch itself returns at the deadline — dx1 round-4 finding 2).
+    let addrs: Vec<std::net::SocketAddr> = match deadline {
+        Some(d) => {
+            let remain = d.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() { return vec![]; }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let h = host.to_string();
+            std::thread::spawn(move || {
+                let v: Vec<std::net::SocketAddr> = (h.as_str(), port).to_socket_addrs().map(|i| i.collect()).unwrap_or_default();
+                let _ = tx.send(v);
+            });
+            rx.recv_timeout(remain).unwrap_or_default()
+        }
+        None => (host, port).to_socket_addrs().map(|i| i.collect()).unwrap_or_default(),
+    };
     if !addrs.is_empty() {
         if let Ok(mut cache) = DNS_CACHE.lock() {
             cache.insert(key, (addrs.clone(), std::time::Instant::now()));
@@ -450,7 +477,7 @@ fn connect(u: &Url, opts: &Options, timeout: Duration) -> Result<Conn, String> {
     } else {
         let mut last_err: Option<std::io::Error> = None;
         let mut stream_opt: Option<TcpStream> = None;
-        for a in resolve_cached(&u.host, u.port) {
+        for a in resolve_cached(&u.host, u.port, opts.deadline) {
             if !addr_allowed(&a, opts.allow_private) { continue; }
             let dur = match opts.deadline {
                 Some(d) => match d.saturating_duration_since(std::time::Instant::now()) { z if z.is_zero() => continue, z => z.min(timeout) },
@@ -556,6 +583,14 @@ fn read_response(conn: &mut Conn, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Se
         (Some(h), _) => Some(h.clone()),
         (None, _) => None,
     };
+    // Body bytes that arrived coalesced with the headers (pending) never
+    // pass through fill(): debit them up front so the shared budget
+    // accounts every wire byte (dx1 round-4 finding 1).
+    if let Some(b) = &byte_budget {
+        if !charge_byte_budget(b, pending.len()) {
+            return Err(ExchangeError::early("byte budget exceeded"));
+        }
+    }
     let mut reader = BodyReader::new(conn, pending).with_hook(eff_hook).with_budget(deadline, byte_budget);
     let body = read_body(&mut reader, status, &headers).map_err(|e| ExchangeError::late(format!("read response body: {e}")))?;
     let clean = reader.at_clean_boundary();
@@ -595,6 +630,13 @@ impl ReadSource for Conn {
             Conn::Tls(t) => t.read(buf),
         }
     }
+}
+
+/// Debit `n` bytes from a shared remaining-bytes budget atomically.
+/// Returns false (leaving the remainder unchanged) when insufficient.
+fn charge_byte_budget(budget: &std::sync::atomic::AtomicUsize, n: usize) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    budget.fetch_update(SeqCst, SeqCst, |rem| if rem >= n { Some(rem - n) } else { None }).is_ok()
 }
 
 /// Buffered reader that never reads past the end of the current message.
@@ -644,10 +686,7 @@ impl<'a, S: ReadSource> BodyReader<'a, S> {
         let n = self.source.read_source(&mut chunk)?;
         if n == 0 { return Ok(false); }
         if let Some(budget) = &self.byte_budget {
-            let charged = budget.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |rem| {
-                if rem >= n { Some(rem - n) } else { None }
-            });
-            if charged.is_err() { return Err("byte budget exceeded".into()); }
+            if !charge_byte_budget(budget, n) { return Err("byte budget exceeded".into()); }
         }
         self.buf.extend_from_slice(&chunk[..n]);
         Ok(true)
@@ -740,12 +779,25 @@ fn read_chunked<S: ReadSource>(reader: &mut BodyReader<'_, S>, out: &mut Vec<u8>
     }
 }
 
-fn finalize(raw: RawResponse) -> Result<Response, String> {
+fn finalize(raw: RawResponse, opts: &Options) -> Result<Response, String> {
     let RawResponse { status, headers, body, .. } = raw;
     let mut body = body;
     if headers.get("content-encoding").map(|v| v.to_lowercase()).as_deref() == Some("gzip") {
         #[cfg(has_zlib)]
-        { body = gunzip(&body)?; }
+        {
+            // Decoded-size bound: when a shared byte budget is active,
+            // cap inflation at the remaining budget and debit the
+            // decoded length afterwards so later/concurrent responses
+            // see the true decoded consumption (dx1 round-4 finding 1).
+            // Without a budget, the absolute MAX_BODY_BYTES cap applies.
+            let cap = match &opts.byte_budget {
+                Some(b) => b.load(std::sync::atomic::Ordering::SeqCst).min(MAX_BODY_BYTES),
+                None => MAX_BODY_BYTES,
+            };
+            let decoded = gunzip(&body, cap)?;
+            if let Some(b) = &opts.byte_budget { let _ = charge_byte_budget(b, decoded.len()); }
+            body = decoded;
+        }
         #[cfg(not(has_zlib))]
         { let _ = &body; return Err("gzip body but zlib not found at build time".into()); }
     }
@@ -856,7 +908,7 @@ fn wrap_gunzip_hook(hook: std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>) -> std::s
 }
 
 #[cfg(has_zlib)]
-fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
+fn gunzip(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     // zlib FFI inflate with gzip window bits (31 = 16 + 15)
     unsafe {
         let mut zs: ZStream = std::mem::zeroed();
@@ -872,8 +924,13 @@ fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
             zs.avail_out = chunk.len() as u32;
             let r = inflate(&mut zs, 0);
             let produced = chunk.len() - zs.avail_out as usize;
+            // Bound decoded bytes BEFORE appending (dx1 round-4):
+            // gzip expansion must not materialize past the cap.
+            if out.len() + produced > cap {
+                inflateEnd(&mut zs);
+                return Err(format!("decoded body exceeds cap: {} + {} > {cap}", out.len(), produced));
+            }
             out.extend_from_slice(&chunk[..produced]);
-            if out.len() > MAX_BODY_BYTES { inflateEnd(&mut zs); return Err(format!("body too large after gunzip: {}", out.len())); }
             if r == 1 { break; } // Z_STREAM_END
             if r != 0 { inflateEnd(&mut zs); return Err(format!("inflate failed: {r}")); }
             if produced == 0 { break; }
@@ -1005,7 +1062,7 @@ impl TlsConn {
             // DIXIE_NET_TIMING=1: per-phase connect breakdown (diagnostics).
             let timing = std::env::var_os("DIXIE_NET_TIMING").is_some();
             let t0 = std::time::Instant::now();
-            let addrs: Vec<std::net::SocketAddr> = resolve_cached(&u.host, u.port);
+            let addrs: Vec<std::net::SocketAddr> = resolve_cached(&u.host, u.port, deadline);
             let t_resolve = t0.elapsed().as_millis();
             // Sequential tries (same policy std used), but now we can time them.
             let mut last_err: Option<std::io::Error> = None;
@@ -1063,7 +1120,11 @@ impl TlsConn {
             let mut off = 0usize;
             while off < bytes.len() {
                 let n = SSL_write(self.ssl, bytes[off..].as_ptr() as *const c_void, (bytes.len() - off) as c_int);
-                if n <= 0 { return Err((off, tls_err_str("TLS write failed"))); }
+                // A failed SSL_write may still have transmitted a record
+                // internally, so off==0 does NOT prove unsent for TLS:
+                // report MAX (delivery unknown) on any write failure after
+                // an attempt (dx1 round-4 finding 3).
+                if n <= 0 { return Err((usize::MAX, tls_err_str("TLS write failed"))); }
                 off += n as usize;
             }
             Ok(off)
@@ -1202,6 +1263,39 @@ mod tests {
         assert_eq!(seen_a.len(), 1, "login server should see exactly one request: {seen_a:?}");
         assert!(seen_a[0].contains("POST /login"), "first request: {}", seen_a[0]);
         assert!(seen_b.lock().unwrap().is_empty(), "redirect target must receive nothing");
+    }
+
+    #[test]
+    fn byte_budget_charge_and_fill_abort() {
+        use std::sync::atomic::AtomicUsize;
+        let b = AtomicUsize::new(10);
+        assert!(charge_byte_budget(&b, 4));
+        assert_eq!(b.load(std::sync::atomic::Ordering::SeqCst), 6);
+        assert!(!charge_byte_budget(&b, 7), "insufficient funds must fail");
+        assert_eq!(b.load(std::sync::atomic::Ordering::SeqCst), 6, "failed debit leaves remainder unchanged");
+        assert!(charge_byte_budget(&b, 6));
+        assert!(!charge_byte_budget(&b, 1));
+        // BodyReader aborts mid-body when the shared budget runs out.
+        let mut src = Cursor::new(b""[..].to_vec());
+        // (Cursor source via existing test impl needs owned vec; use pending:
+        //  pending bytes are debited by read_response, fill charges the rest.)
+        let mut src2 = Cursor::new(vec![b'x'; 100]);
+        let budget = std::sync::Arc::new(AtomicUsize::new(10));
+        let mut reader = BodyReader::new(&mut src2, vec![]).with_budget(None, Some(budget.clone()));
+        let mut body = Vec::new();
+        assert!(reader.read_exact_n(50, &mut body).is_err(), "fill must abort over budget");
+        let _ = &mut src;
+    }
+
+    #[cfg(has_zlib)]
+    #[test]
+    fn gunzip_cap_bounds_before_append() {
+        // gzip("hello world " x100) = 1200 bytes decoded, 43 compressed.
+        let gz: [u8; 43] = [31, 139, 8, 0, 0, 0, 0, 0, 0, 19, 203, 72, 205, 201, 201, 87, 40, 207, 47, 202, 73, 81, 200, 24, 101, 143, 178, 71, 217, 163, 236, 65, 204, 6, 0, 23, 31, 177, 255, 176, 4, 0, 0];
+        let out = gunzip(&gz, 4096).unwrap();
+        assert_eq!(out.len(), 1200);
+        assert!(gunzip(&gz, 100).is_err(), "cap below decoded size must fail without materializing");
+        assert!(gunzip(&gz, 1200).is_ok());
     }
 
     #[test]

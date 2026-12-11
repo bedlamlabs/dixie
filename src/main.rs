@@ -512,6 +512,10 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, Str
     let mut level: Vec<(String, String)> = Vec::new(); // (referrer url, code)
     for (url, code) in entries { level.push((url.clone(), code.clone())); }
     let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![], deadline: None, byte_budget: None };
+    // ONE shared byte budget + absolute deadline for the whole operation
+    // (all BFS levels), enforced inside net.rs transport/decoding.
+    let budget = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(PREFETCH_MAX_BYTES * 2));
+    let deadline_abs = t_start + deadline;
     for _depth in 0..3 {
         if t_start.elapsed() > deadline || seen.len() >= PREFETCH_MAX_URLS { break; }
         let mut urls: Vec<String> = Vec::new();
@@ -523,17 +527,14 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, Str
             }
         }
         if urls.is_empty() { break; }
-        // In-transport budgets (dx1 re-review round 3): one absolute
-        // deadline + one shared byte budget enforced inside net.rs
-        // (connect_timeout + BodyReader fills), so concurrent reads stop
-        // the moment either is exhausted — not after materialization.
-        let budget = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(PREFETCH_MAX_BYTES * 2));
-        let deadline_abs = t_start + deadline;
         let fetched = parallel_map(&urls, |u| {
             let t = Instant::now();
             let remaining = deadline.saturating_sub(t_start.elapsed()).as_millis() as u64;
             if remaining == 0 {
                 return (Err("prefetch deadline exceeded".to_string()), 0);
+            }
+            if budget.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return (Err("prefetch byte budget exceeded".to_string()), 0);
             }
             let mut o2 = sopts.clone();
             o2.timeout_ms = remaining.min(sopts.timeout_ms.max(1));
