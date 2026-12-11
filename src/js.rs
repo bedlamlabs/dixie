@@ -2380,7 +2380,7 @@ mod tests {
                             let n = s.read(&mut buf).unwrap_or(0);
                             let req = String::from_utf8_lossy(&buf[..n]).to_string();
                             if req.contains("/follow") { f.fetch_add(1, AtomicOrdering::SeqCst); } else { a.fetch_add(1, AtomicOrdering::SeqCst); }
-                            std::thread::sleep(Duration::from_millis(20));
+                            std::thread::sleep(Duration::from_millis(2));
                             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
                         });
                     }
@@ -2394,17 +2394,19 @@ mod tests {
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
         let base = format!("http://127.0.0.1:{port}/");
         let t0 = Instant::now();
-        let out = execute(&mut doc, &scripts, &base, &RunOpts { timeout_ms: 9000, allow_private: true, actions: vec![], auth: vec![] });
+        let out = execute(&mut doc, &scripts, &base, &RunOpts { timeout_ms: 20000, allow_private: true, actions: vec![], auth: vec![] });
         let txt = doc.text_content(doc.root);
         assert!(out.errors.iter().any(|e| e.contains("truncated")), "truncation path must have fired, errors: {:?}", out.errors);
         assert!(txt.contains("rejected"), "rejection continuation must have run, got: {txt}");
         assert!(!txt.contains("followed"), "follow-up fetch must not fulfill, got: {txt}");
         assert_eq!(follow_hits.load(AtomicOrdering::SeqCst), 0, "zero follow-up workers after terminal settlement");
         assert!(api_hits.load(AtomicOrdering::SeqCst) > 100, "tick fetches must have run during rounds, hits={}", api_hits.load(AtomicOrdering::SeqCst));
-        // Guard: truncation must fire before the configured 9s page
-        // deadline (+2s slack for slow runners; CI once took 8.66s).
-        // The truncated-error assertion above is the path distinguisher.
-        assert!(t0.elapsed() < Duration::from_millis(11000), "truncation must beat the 9s deadline (+2s slack), took {:?}", t0.elapsed());
+        // Guard: truncation must fire before the configured 20s page
+        // deadline (+2s slack). The truncated-error assertion above is
+        // the path distinguisher; with a 2ms server delay the 100
+        // final-phase rounds complete well inside the budget even on
+        // slow runners (a 20ms delay once let the deadline preempt).
+        assert!(t0.elapsed() < Duration::from_millis(22000), "truncation must beat the 20s deadline (+2s slack), took {:?}", t0.elapsed());
     }
 
     #[test]
