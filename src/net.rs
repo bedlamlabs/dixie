@@ -116,13 +116,18 @@ pub fn is_private_host(host: &str) -> bool {
     false
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     pub timeout_ms: u64,
     pub allow_private: bool,
     pub user_agent: String,
     pub headers: Vec<(String, String)>,
     pub block_patterns: Vec<String>,
+    /// Streaming body hook: invoked with each framed body chunk as it is
+    /// read (still gzip-compressed if the server gzipped; the fetch layer
+    /// inflates before invoking user hooks). Used by main.rs to speculatively
+    /// fetch <script src> subresources while the HTML is still downloading.
+    pub chunk_hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 #[derive(Clone, Debug)]
@@ -185,7 +190,7 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
     // is the one case we retry on a freshly opened connection.
     if let Some(mut conn) = pool_take(u) {
         conn.set_timeouts(timeout);
-        match send_and_read(&mut conn, &request) {
+        match send_and_read(&mut conn, &request, opts.chunk_hook.clone()) {
             Ok((raw, clean)) => {
                 recycle(u, conn, &raw, clean);
                 return finalize(raw);
@@ -196,7 +201,7 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
     }
 
     let mut conn = connect(u, timeout)?;
-    let (raw, clean) = send_and_read(&mut conn, &request).map_err(|e| e.message)?;
+    let (raw, clean) = send_and_read(&mut conn, &request, opts.chunk_hook.clone()).map_err(|e| e.message)?;
     recycle(u, conn, &raw, clean);
     finalize(raw)
 }
@@ -375,12 +380,12 @@ impl ExchangeError {
 
 /// Send one request and read its framed response. The bool is true when the
 /// connection sits exactly on a message boundary and may be pooled.
-fn send_and_read(conn: &mut Conn, request: &[u8]) -> Result<(RawResponse, bool), ExchangeError> {
+fn send_and_read(conn: &mut Conn, request: &[u8], hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>) -> Result<(RawResponse, bool), ExchangeError> {
     conn.write_all(request).map_err(|e| ExchangeError::early(format!("write request: {e}")))?;
-    read_response(conn)
+    read_response(conn, hook)
 }
 
-fn read_response(conn: &mut Conn) -> Result<(RawResponse, bool), ExchangeError> {
+fn read_response(conn: &mut Conn, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>) -> Result<(RawResponse, bool), ExchangeError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     let header_end = loop {
@@ -396,7 +401,14 @@ fn read_response(conn: &mut Conn) -> Result<(RawResponse, bool), ExchangeError> 
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let pending: Vec<u8> = buf[header_end + 4..].to_vec();
     let (version, status, headers) = parse_head(&head);
-    let mut reader = BodyReader::new(conn, pending);
+    // Hooks receive framed body bytes; for gzip responses wrap the user
+    // hook with an incremental inflater so callers see plaintext.
+    let eff_hook = match (&hook, headers.get("content-encoding").map(|v| v.to_lowercase()).as_deref()) {
+        (Some(h), Some(enc)) if enc == "gzip" => Some(wrap_gunzip_hook(h.clone())),
+        (Some(h), _) => Some(h.clone()),
+        (None, _) => None,
+    };
+    let mut reader = BodyReader::new(conn, pending).with_hook(eff_hook);
     let body = read_body(&mut reader, status, &headers).map_err(|e| ExchangeError::late(format!("read response body: {e}")))?;
     let clean = reader.at_clean_boundary();
     Ok((RawResponse { version, status, headers, body }, clean))
@@ -442,10 +454,23 @@ struct BodyReader<'a, S: ReadSource> {
     source: &'a mut S,
     buf: Vec<u8>,
     pos: usize,
+    hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 impl<'a, S: ReadSource> BodyReader<'a, S> {
-    fn new(source: &'a mut S, pending: Vec<u8>) -> Self { Self { source, buf: pending, pos: 0 } }
+    fn new(source: &'a mut S, pending: Vec<u8>) -> Self { Self { source, buf: pending, pos: 0, hook: None } }
+
+    fn with_hook(mut self, hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>) -> Self {
+        self.hook = hook;
+        self
+    }
+
+    fn fire_hook(&self, from: usize, len: usize) {
+        if let Some(h) = &self.hook {
+            let end = (from + len).min(self.buf.len());
+            if end > from { h(&self.buf[from..end]); }
+        }
+    }
 
     /// Discard consumed bytes, then pull more from the source.
     fn fill(&mut self) -> Result<bool, String> {
@@ -476,9 +501,11 @@ impl<'a, S: ReadSource> BodyReader<'a, S> {
         while n > 0 {
             if self.pos >= self.buf.len() && !self.fill()? { return Err("unexpected EOF while reading body".into()); }
             let take = (self.buf.len() - self.pos).min(n);
+            let from = self.pos;
             out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
             self.pos += take;
             n -= take;
+            self.fire_hook(from, take);
         }
         Ok(())
     }
@@ -486,8 +513,11 @@ impl<'a, S: ReadSource> BodyReader<'a, S> {
     fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
         loop {
             if self.pos < self.buf.len() {
+                let from = self.pos;
+                let len = self.buf.len() - self.pos;
                 out.extend_from_slice(&self.buf[self.pos..]);
                 self.pos = self.buf.len();
+                self.fire_hook(from, len);
             }
             if !self.fill()? { return Ok(()); }
         }
@@ -532,7 +562,12 @@ fn read_chunked<S: ReadSource>(reader: &mut BodyReader<'_, S>, out: &mut Vec<u8>
         if out.len() + size > MAX_BODY_BYTES { return Err("body too large".into()); }
         reader.read_exact_n(size, out)?;
         let mut crlf = Vec::new();
-        reader.read_exact_n(2, &mut crlf)?;
+        // Framing bytes must not reach the body hook (would corrupt the
+        // gzip stream for streaming consumers).
+        let saved_hook = reader.hook.take();
+        let crlf_res = reader.read_exact_n(2, &mut crlf);
+        reader.hook = saved_hook;
+        crlf_res?;
         if crlf != b"\r\n" { return Err("malformed chunk terminator".into()); }
     }
 }
@@ -550,32 +585,101 @@ fn finalize(raw: RawResponse) -> Result<Response, String> {
 }
 
 #[cfg(has_zlib)]
+#[repr(C)]
+struct ZStream {
+    next_in: *const u8,
+    avail_in: u32,
+    total_in: usize,
+    next_out: *mut u8,
+    avail_out: u32,
+    total_out: usize,
+    msg: *const std::ffi::c_char,
+    state: *mut std::ffi::c_void,
+    zalloc: Option<extern "C" fn(*mut std::ffi::c_void, u32, u32) -> *mut std::ffi::c_void>,
+    zfree: Option<extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
+    opaque: *mut std::ffi::c_void,
+    data_type: i32,
+    adler: usize,
+    reserved: usize,
+}
+
+#[cfg(has_zlib)]
+#[link(name = "z")]
+extern "C" {
+    fn inflateInit2_(strm: *mut ZStream, window_bits: i32, version: *const std::ffi::c_char, stream_size: i32) -> i32;
+    fn inflate(strm: *mut ZStream, flush: i32) -> i32;
+    fn inflateEnd(strm: *mut ZStream) -> i32;
+    fn zlibVersion() -> *const std::ffi::c_char;
+}
+
+/// Incremental gzip inflater for streaming body hooks: feed compressed
+/// chunks as they arrive, plaintext comes out via the callback. On any
+/// inflate error it goes inert (the hook simply stops firing plaintext);
+/// the authoritative body is still produced by gunzip() in finalize().
+#[cfg(has_zlib)]
+struct ChunkInflater {
+    zs: Box<ZStream>,
+    failed: bool,
+}
+
+/// Only ever touched under its Mutex (inside wrap_gunzip_hook), so moving
+/// it between threads is safe.
+#[cfg(has_zlib)]
+unsafe impl Send for ChunkInflater {}
+
+#[cfg(has_zlib)]
+impl ChunkInflater {
+    fn new() -> Self {
+        let mut zs: Box<ZStream> = Box::new(unsafe { std::mem::zeroed() });
+        unsafe { inflateInit2_(&mut *zs, 31, zlibVersion(), std::mem::size_of::<ZStream>() as i32); }
+        Self { zs, failed: false }
+    }
+    fn feed(&mut self, data: &[u8], cb: &dyn Fn(&[u8])) {
+        if self.failed || data.is_empty() { return; }
+        unsafe {
+            self.zs.next_in = data.as_ptr();
+            self.zs.avail_in = data.len() as u32;
+            let mut out = vec![0u8; 16 * 1024];
+            loop {
+                self.zs.next_out = out.as_mut_ptr();
+                self.zs.avail_out = out.len() as u32;
+                let r = inflate(&mut *self.zs, 0);
+                let produced = out.len() - self.zs.avail_out as usize;
+                if produced > 0 { cb(&out[..produced]); }
+                if r == 1 { break; } // Z_STREAM_END
+                if r != 0 {
+                    if std::env::var_os("DIXIE_SPEC_DEBUG").is_some() { eprintln!("[spec] inflate failed r={r} avail_in={} data_len={}", self.zs.avail_in, data.len()); }
+                    self.failed = true; break;
+                }
+                if self.zs.avail_in == 0 { break; }
+            }
+        }
+    }
+}
+
+#[cfg(has_zlib)]
+impl Drop for ChunkInflater {
+    fn drop(&mut self) {
+        unsafe { inflateEnd(&mut *self.zs); }
+    }
+}
+
+/// Wrap a body hook so it receives decompressed plaintext chunks.
+fn wrap_gunzip_hook(hook: std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>) -> std::sync::Arc<dyn Fn(&[u8]) + Send + Sync> {
+    #[cfg(has_zlib)]
+    {
+        let inflater = std::sync::Mutex::new(ChunkInflater::new());
+        std::sync::Arc::new(move |bytes: &[u8]| {
+            if let Ok(mut inf) = inflater.lock() { inf.feed(bytes, &*hook); }
+        })
+    }
+    #[cfg(not(has_zlib))]
+    { hook }
+}
+
+#[cfg(has_zlib)]
 fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
     // zlib FFI inflate with gzip window bits (31 = 16 + 15)
-    #[repr(C)]
-    struct ZStream {
-        next_in: *const u8,
-        avail_in: u32,
-        total_in: usize,
-        next_out: *mut u8,
-        avail_out: u32,
-        total_out: usize,
-        msg: *const std::ffi::c_char,
-        state: *mut std::ffi::c_void,
-        zalloc: Option<extern "C" fn(*mut std::ffi::c_void, u32, u32) -> *mut std::ffi::c_void>,
-        zfree: Option<extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
-        opaque: *mut std::ffi::c_void,
-        data_type: i32,
-        adler: usize,
-        reserved: usize,
-    }
-    #[link(name = "z")]
-    extern "C" {
-        fn inflateInit2_(strm: *mut ZStream, window_bits: i32, version: *const std::ffi::c_char, stream_size: i32) -> i32;
-        fn inflate(strm: *mut ZStream, flush: i32) -> i32;
-        fn inflateEnd(strm: *mut ZStream) -> i32;
-        fn zlibVersion() -> *const std::ffi::c_char;
-    }
     unsafe {
         let mut zs: ZStream = std::mem::zeroed();
         zs.next_in = data.as_ptr();

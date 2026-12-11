@@ -2,7 +2,9 @@
 """Dixie benchmark harness — baseline vs budget gate.
 
 Engines: dixie-rust (this repo, target/release/dixie), dixie-ts (current
-TypeScript Dixie dist bundle), lightpanda, headless Chrome.
+TypeScript Dixie dist bundle), lightpanda, headless Chrome (Google
+Chrome), headless Chromium (separate binary, reference column only;
+not part of the budget aggregate).
 Scenarios: real URLs (no local fixtures for the gate; network included
 identically for every engine).
 Budget rule (owner contract): per scenario, wall time and peak RSS of
@@ -28,6 +30,10 @@ STATIC_URLS = {"https://example.com"}
 CHROME_CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "chromium", "google-chrome", "chromium-browser",
+]
+CHROMIUM_CANDIDATES = [
+    "/opt/homebrew/bin/chromium",
+    "chromium", "chromium-browser",
 ]
 REPO = Path(__file__).resolve().parent.parent
 
@@ -77,7 +83,17 @@ def find_chrome(explicit=None):
     return None
 
 
-def engine_commands(url, engines, dixie_rust, dixie_ts_dist, chrome):
+def find_chromium(explicit=None):
+    if explicit:
+        return explicit
+    import shutil
+    for c in CHROMIUM_CANDIDATES:
+        if Path(c).exists() or shutil.which(c):
+            return c
+    return None
+
+
+def engine_commands(url, engines, dixie_rust, dixie_ts_dist, chrome, chromium=None):
     cmds = {}
     if "dixie-rust" in engines:
         cmds["dixie-rust"] = [dixie_rust, "render", url, "--format", "json", "--timeout", "15000"]
@@ -90,6 +106,9 @@ def engine_commands(url, engines, dixie_rust, dixie_ts_dist, chrome):
     if "chrome" in engines and chrome:
         cmds["chrome-dumpdom"] = [chrome, "--headless", "--disable-gpu", "--no-sandbox",
                                   "--virtual-time-budget=8000", "--dump-dom", url]
+    if "chromium" in engines and chromium:
+        cmds["chromium-headless"] = [chromium, "--headless", "--disable-gpu", "--no-sandbox",
+                                     "--virtual-time-budget=8000", "--dump-dom", url]
     if "curl" in engines:
         cmds["curl"] = ["curl", "-s", "-A", "Mozilla/5.0", url]
     return cmds
@@ -104,11 +123,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--label", default="run")
-    ap.add_argument("--engines", default="dixie-rust,dixie-ts,lightpanda,chrome,curl")
+    ap.add_argument("--engines", default="dixie-rust,dixie-ts,lightpanda,chrome,chromium,curl")
     ap.add_argument("--urls", default=",".join(DEFAULT_URLS))
     ap.add_argument("--dixie-rust", default=str(REPO / "target/release/dixie"))
     ap.add_argument("--dixie-ts-dist", default=str(REPO / "dist/dixie.mjs"))
     ap.add_argument("--chrome", default=None)
+    ap.add_argument("--chromium", default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--skip-budget", action="store_true", help="measure only, never fail")
     args = ap.parse_args()
@@ -119,6 +139,10 @@ def main():
     if "chrome" in engines and not chrome:
         print("chrome not found; skipping chrome engine", file=sys.stderr)
         engines.discard("chrome")
+    chromium = find_chromium(args.chromium)
+    if "chromium" in engines and not chromium:
+        print("chromium not found; skipping chromium engine", file=sys.stderr)
+        engines.discard("chromium")
 
     results = {"label": args.label, "runsPerEngine": args.runs, "scenarios": {}}
     failures = []
@@ -137,7 +161,7 @@ def main():
 
     for url in urls:
         results["scenarios"][url] = {}
-        for name, argv in engine_commands(url, engines, args.dixie_rust, args.dixie_ts_dist, chrome).items():
+        for name, argv in engine_commands(url, engines, args.dixie_rust, args.dixie_ts_dist, chrome, chromium).items():
             runs = [run_once(argv) for _ in range(args.runs)]
             results["scenarios"][url][name] = {
                 "medianWallMs": median_of(runs, "wallMs"),

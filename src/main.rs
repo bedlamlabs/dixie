@@ -255,7 +255,7 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, net_log: &mut Vec<Ne
     let mut seen: HashSet<String> = HashSet::new();
     let mut level: Vec<(String, String)> = Vec::new(); // (referrer url, code)
     for (url, code) in entries { level.push((url.clone(), code.clone())); }
-    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
     for _depth in 0..3 {
         let mut urls: Vec<String> = Vec::new();
         for (referrer, code) in &level {
@@ -291,10 +291,152 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, net_log: &mut Vec<Ne
     primed
 }
 
+/// Speculative subresource fetcher driven by the HTML streaming hook:
+/// as response bytes arrive (decompressed by net.rs), scan for
+/// `<script src=...>` tags and start fetching them immediately, while
+/// the rest of the HTML is still downloading. Results are keyed by
+/// resolved URL and consumed by the normal collect phase; a miss just
+/// falls back to the regular parallel fetch. Base URL is the *request*
+/// URL (redirect target unknown at scan time), so post-redirect specs
+/// may simply miss — never incorrect, only wasted.
+struct SpecState {
+    pending: Vec<u8>,
+    seen: std::collections::HashSet<String>,
+    handles: Vec<std::thread::JoinHandle<(String, Result<net::Response, String>, u64)>>,
+    base: String,
+    sopts: net::Options,
+}
+
+const SPEC_MAX_SCRIPTS: usize = 16;
+
+impl SpecState {
+    fn new(base: String, sopts: net::Options) -> Self {
+        Self { pending: Vec::new(), seen: std::collections::HashSet::new(), handles: Vec::new(), base, sopts }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if std::env::var_os("DIXIE_SPEC_DEBUG").is_some() {
+            eprintln!("[spec] feed {}B starts={:?}", bytes.len(), String::from_utf8_lossy(&bytes[..bytes.len().min(60)]));
+        }
+        self.pending.extend_from_slice(bytes);
+        loop {
+            let Some(start) = find_script_open(&self.pending) else {
+                let keep = split_tail_len(&self.pending, b"<script");
+                let dropn = self.pending.len().saturating_sub(keep);
+                self.pending.drain(..dropn);
+                break;
+            };
+            // Find the closing '>' of the opening tag, respecting quotes.
+            let mut quote: Option<u8> = None;
+            let mut gt: Option<usize> = None;
+            let mut i = start;
+            while i < self.pending.len() {
+                let c = self.pending[i];
+                match quote {
+                    Some(q) if c == q => quote = None,
+                    Some(_) => {}
+                    None if c == b'"' || c == b'\'' => quote = Some(c),
+                    None if c == b'>' => { gt = Some(i); break; }
+                    None => {}
+                }
+                i += 1;
+            }
+            let Some(gt) = gt else {
+                if self.pending.len() > 128 * 1024 {
+                    self.pending.drain(..start);
+                    continue;
+                }
+                break; // incomplete tag: wait for more bytes
+            };
+            let tag = String::from_utf8_lossy(&self.pending[start..=gt]).into_owned();
+            self.pending.drain(..=gt);
+            self.on_tag(&tag);
+        }
+    }
+
+    fn on_tag(&mut self, tag: &str) {
+        if std::env::var_os("DIXIE_SPEC_DEBUG").is_some() { eprintln!("[spec] tag={tag}"); }
+        let (src, typ) = parse_script_tag(tag);
+        let Some(src) = src else { return; };
+        let typ = typ.unwrap_or_default();
+        if typ.contains("json") || typ.contains("template") { return; }
+        if src.trim().to_lowercase().starts_with("data:") { return; }
+        let url = net::resolve(&self.base, &src);
+        if !self.seen.insert(url.clone()) || self.handles.len() >= SPEC_MAX_SCRIPTS { return; }
+        let sopts = self.sopts.clone();
+        let handle = std::thread::spawn(move || {
+            let t = Instant::now();
+            let r = net::fetch(&url, &sopts);
+            (url, r, t.elapsed().as_millis() as u64)
+        });
+        self.handles.push(handle);
+    }
+}
+
+fn find_script_open(hay: &[u8]) -> Option<usize> {
+    hay.windows(7).position(|w| w.eq_ignore_ascii_case(b"<script"))
+}
+
+/// Length of the longest suffix of `hay` that is a proper prefix of
+/// `needle` (case-insensitive) — bytes to retain across chunk splits.
+fn split_tail_len(hay: &[u8], needle: &[u8]) -> usize {
+    let max = (needle.len() - 1).min(hay.len());
+    for k in (1..=max).rev() {
+        if hay[hay.len() - k..].eq_ignore_ascii_case(&needle[..k]) { return k; }
+    }
+    0
+}
+
+/// Extract (src, type) from a `<script ...>` opening tag.
+fn parse_script_tag(tag: &str) -> (Option<String>, Option<String>) {
+    let inner = tag.strip_prefix('<').unwrap_or(tag);
+    let inner = inner.strip_prefix("script").or_else(|| inner.strip_prefix("SCRIPT")).unwrap_or(inner);
+    let inner = inner.strip_suffix('>').unwrap_or(inner);
+    let b = inner.as_bytes();
+    let (mut src, mut typ) = (None, None);
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') { i += 1; }
+        if i >= b.len() { break; }
+        if b[i] == b'>' { break; }
+        let ns = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'>' { i += 1; }
+        if i == ns { i += 1; continue; } // guarantee progress on stray '=' etc.
+        let name = &inner[ns..i];
+        while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+        let mut value: Option<&str> = None;
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                i += 1;
+                let vs = i;
+                while i < b.len() && b[i] != q { i += 1; }
+                value = Some(&inner[vs..i]);
+                if i < b.len() { i += 1; }
+            } else {
+                let vs = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' { i += 1; }
+                value = Some(&inner[vs..i]);
+            }
+        }
+        match name.to_lowercase().as_str() {
+            "src" if src.is_none() => src = value.map(|s| s.to_string()),
+            "type" if typ.is_none() => typ = value.map(|s| s.to_lowercase()),
+            _ => {}
+        }
+    }
+    (src, typ)
+}
+
 fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, String> {
     let t_all = Instant::now();
     let mut net_log: Vec<NetEntry> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    // Streaming speculation state (http(s) inputs with JS enabled only):
+    // populated by the chunk hook during the HTML fetch below.
+    let mut spec_scanner: Option<std::sync::Arc<std::sync::Mutex<SpecState>>> = None;
     let (html, final_url) = if input.starts_with("data:") {
         let h = decode_data_url(input)?;
         (h, input.to_string())
@@ -308,7 +450,19 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
     } else if input.starts_with("http://") || input.starts_with("https://") {
         let mut headers = Vec::new();
         if !o.token.is_empty() { headers.push(("Authorization".into(), format!("Bearer {}", o.token))); }
-        let nopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers, block_patterns: vec![] };
+        let mut nopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers, block_patterns: vec![], chunk_hook: None };
+        if !o.no_js {
+            let sopts_spec = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
+            let sc = std::sync::Arc::new(std::sync::Mutex::new(SpecState::new(input.to_string(), sopts_spec)));
+            let hook = {
+                let sc = sc.clone();
+                std::sync::Arc::new(move |b: &[u8]| {
+                    if let Ok(mut g) = sc.lock() { g.feed(b); }
+                }) as std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>
+            };
+            nopts.chunk_hook = Some(hook);
+            spec_scanner = Some(sc);
+        }
         let t = Instant::now();
         let resp = net::fetch(input, &nopts)?;
         net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms: t.elapsed().as_millis() as u64, bytes: resp.body.len() });
@@ -349,14 +503,32 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
                 if !code.trim().is_empty() { jobs.push(ScriptJob::Inline { code, module: is_module }); }
             }
         }
-        let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+        let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
         let external: Vec<usize> = jobs.iter().enumerate().filter_map(|(i, j)| matches!(j, ScriptJob::External { .. }).then_some(i)).collect();
+        // Join streaming-speculation fetches (started during HTML download).
+        let mut spec_results: std::collections::HashMap<String, (Result<net::Response, String>, u64)> = std::collections::HashMap::new();
+        if let Some(sc) = &spec_scanner {
+            let t_spec = Instant::now();
+            let mut handles = Vec::new();
+            if let Ok(mut g) = sc.lock() { handles = std::mem::take(&mut g.handles); }
+            for h in handles {
+                if let Ok((url, res, ms)) = h.join() { spec_results.insert(url, (res, ms)); }
+            }
+            if std::env::var_os("DIXIE_TIMING").is_some() {
+                eprintln!("[timing] speculative_join={}ms ({} results)", t_spec.elapsed().as_millis(), spec_results.len());
+            }
+        }
         let t_scripts = Instant::now();
         let mut fetched = parallel_map(&external, |&i| {
             let ScriptJob::External { url, .. } = &jobs[i] else { unreachable!("external index") };
-            let t = Instant::now();
-            let result = net::fetch(url, &sopts);
-            (i, result, t.elapsed().as_millis() as u64)
+            let (result, ms) = match spec_results.get(url) {
+                Some((r, ms)) => (r.clone(), *ms),
+                None => {
+                    let t = Instant::now();
+                    (net::fetch(url, &sopts), t.elapsed().as_millis() as u64)
+                }
+            };
+            (i, result, ms)
         });
         fetched.sort_by_key(|(i, _, _)| *i); // explicit: results back in document order
         let phase_timing = std::env::var_os("DIXIE_TIMING").is_some();
@@ -426,7 +598,7 @@ fn collect_css(doc: &Doc, base_url: &str, o: &Opts, net_log: &mut Vec<NetEntry>)
     let sheets: Vec<(String, String)> = doc.query_all("link[rel=\"stylesheet\"]", doc.root).iter()
         .filter_map(|&lid| doc.nodes[lid].attr("href").map(|href| (href.to_string(), net::resolve(base_url, href))))
         .collect();
-    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
     let fetched = parallel_map(&sheets, |(_, full)| {
         let t = Instant::now();
         let result = net::fetch(full, &sopts);
@@ -1148,4 +1320,48 @@ fn extract_expect_strings(chunk: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec_state() -> SpecState {
+        SpecState::new("http://127.0.0.1:9/dir/page".into(), net::Options { allow_private: true, timeout_ms: 500, ..Default::default() })
+    }
+
+    #[test]
+    fn parse_script_tag_variants() {
+        let (src, typ) = parse_script_tag("<script src=\"/a.js\" type=\"module\">");
+        assert_eq!(src.as_deref(), Some("/a.js"));
+        assert_eq!(typ.as_deref(), Some("module"));
+        let (src, typ) = parse_script_tag("<SCRIPT SRC='/b.js' defer>");
+        assert_eq!(src.as_deref(), Some("/b.js"));
+        assert_eq!(typ, None);
+        let (src, _) = parse_script_tag("<script src=/c.js>");
+        assert_eq!(src.as_deref(), Some("/c.js"));
+        let (src, _) = parse_script_tag("<script>var x=1;</script>");
+        assert_eq!(src, None);
+    }
+
+    #[test]
+    fn scanner_handles_chunk_splits_and_dedupes() {
+        let mut st = spec_state();
+        st.feed(b"<html><scr");
+        st.feed(b"ipt src=\"/a.js\">hello</scr");
+        st.feed(b"ipt src=\"/a.js\"><script type=\"application/ld+json\" src=\"/j.js\">");
+        assert_eq!(st.handles.len(), 1, "duplicate and ld+json scripts must not spawn");
+        assert!(st.seen.contains("http://127.0.0.1:9/a.js"));
+        for h in st.handles { let _ = h.join(); }
+    }
+
+    #[test]
+    fn scanner_waits_for_incomplete_tag() {
+        let mut st = spec_state();
+        st.feed(b"<script src=\"/partial.js\"");
+        assert_eq!(st.handles.len(), 0);
+        st.feed(b" >");
+        assert_eq!(st.handles.len(), 1);
+        for h in st.handles { let _ = h.join(); }
+    }
 }
