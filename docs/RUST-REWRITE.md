@@ -88,7 +88,7 @@ Legend: ✅ working in slice · 🟡 partial · ❌ not yet (tracked below)
 | CLI | render/links/text/query/screenshot/semantic/snapshot/structure/forms/a11y/css-audit/api/har/meta/diff/bench/run/smoke(JSON)/redact/init | ✅ |
 | CLI | mock-record/mock-replay/inspect/component/fidelity/lighthouse/expected-calls | ❌ exit 2 unimplemented (explicit) |
 | Output | JSON (Scout PageContent superset incl. `html`), YAML, Markdown, semantic tree, CSV links | ✅ |
-| Network | HTTP, HTTPS (verified), redirects, gzip, chunked, cookies *(page fetch only)*, bearer `--token` | 🟡 cookies jar import/export not yet |
+| Network | HTTP, HTTPS (verified), redirects, gzip, chunked, per-host bearer auth (`~/.config/dixie/auth.conf`: static token or login-mint with JWT cache; host-scoped, stripped on cross-host redirects; localStorage-seeded), legacy `--token` | 🟡 cookie jar not yet |
 | Security | SSRF deny-by-default in-binary, sandbox process per render is the *binary itself* (one-shot process), resource caps (timeout/interrupt deadline) | 🟡 memory ceiling not enforced |
 | DOM/JS | parser, selectors, events (click), forms mutation, timers, fetch(), storage, console/errors capture | 🟡 module scripts (`type=module`/imports) not bundled — recorded as script failures; `spa-module-fetch` worktree learnings to fold in |
 | Visual | cascade/computed (subset props), media width, block/inline layout, real rects, TTF text paint, PNG screenshot, backgrounds | 🟡 flex/grid not implemented (blocks flow as stacked blocks); no image decoding (alt text + placeholder boxes); no animations/canvas/WebGL |
@@ -124,7 +124,8 @@ surfaces (planned), SSRF block lists (done, URL/CIDR forms partial).
 3. MCP stdio+HTTP, CDP serve, localhost REST, batch/crawl/map commands.
 4. HAR record/replay, mock routes, expected-calls, fidelity diff command,
    TS smoke-config compatibility decision.
-5. Cookie jar persistence + per-domain `.dixie` auth acquisition.
+5. Cookie jar persistence (per-domain bearer/login auth acquisition
+   shipped via auth.conf; cookie sessions remain).
 6. Memory ceiling enforcement; binding-surface security audit.
 7. PDF/Office parse (stretch).
 8. Scout contract suite (86 tests) + TS Dixie suite golden suite against
