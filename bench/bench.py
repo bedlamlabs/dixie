@@ -86,7 +86,17 @@ def find_chrome(explicit=None):
 def find_chromium(explicit=None):
     if explicit:
         return explicit
-    import shutil
+    import glob, shutil
+    home = Path.home()
+    patterns = [
+        str(home / "Library/Caches/ms-playwright" / "chromium_headless_shell-*" / "chrome-headless-shell-mac-arm64" / "chrome-headless-shell"),
+        str(home / "Library/Caches/ms-playwright" / "chromium_headless_shell-*" / "chrome-linux" / "headless_shell"),
+        str(home / ".cache/ms-playwright" / "chromium_headless_shell-*" / "chrome-linux" / "headless_shell"),
+    ]
+    for pat in patterns:
+        hits = sorted(glob.glob(pat))
+        if hits:
+            return hits[-1]
     for c in CHROMIUM_CANDIDATES:
         if Path(c).exists() or shutil.which(c):
             return c
@@ -107,8 +117,14 @@ def engine_commands(url, engines, dixie_rust, dixie_ts_dist, chrome, chromium=No
         cmds["chrome-dumpdom"] = [chrome, "--headless", "--disable-gpu", "--no-sandbox",
                                   "--virtual-time-budget=8000", "--dump-dom", url]
     if "chromium" in engines and chromium:
-        cmds["chromium-headless"] = [chromium, "--headless", "--disable-gpu", "--no-sandbox",
-                                     "--virtual-time-budget=8000", "--dump-dom", url]
+        # Playwright headless-shell binaries are headless by construction
+        # and reject/ignore --headless; full Chromium needs the flag.
+        if "headless" in chromium:
+            cmds["chromium-headless"] = [chromium, "--no-sandbox",
+                                         "--virtual-time-budget=8000", "--dump-dom", url]
+        else:
+            cmds["chromium-headless"] = [chromium, "--headless", "--disable-gpu", "--no-sandbox",
+                                         "--virtual-time-budget=8000", "--dump-dom", url]
     if "curl" in engines:
         cmds["curl"] = ["curl", "-s", "-A", "Mozilla/5.0", url]
     return cmds
