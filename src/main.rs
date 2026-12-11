@@ -103,6 +103,7 @@ fn parse_args(argv: &[String]) -> Opts {
         };
         match a.as_str() {
             "--format" | "-f" => o.format = next_val(&mut o.clone(), &mut i),
+            "--markdown" => o.format = "markdown".into(),
             "--only-main-content" => { o.only_main_content = true; if o.format == "json" { o.format = "markdown".into(); } }
             "--wait-for" => { let v = next_val(&mut o.clone(), &mut i); o.wait_for_ms = v.parse().unwrap_or(0); }
             "-h" | "--help" | "-help" => { o.command = "--help".into(); return o; }
@@ -1391,7 +1392,8 @@ fn run(o: &Opts) -> i32 {
     match o.command.as_str() {
         "--version" => { println!("dixie {VERSION}"); 0 }
         "--help" | "-h" | "-help" | "help" => {
-            println!("dixie — DOM-level CLI browser for AI agents\nUSAGE\n  dixie [site] [format]                  scrape a site (defaults: render, json)\n  dixie <command> [url] [selector] [options]\nEXAMPLES\n  dixie https://example.com\n  dixie https://example.com markdown\n  dixie https://example.com --only-main-content\n  dixie render https://example.com --format json --wait-for 2000\nCOMMANDS\n  render links text query semantic snapshot structure forms a11y css-audit api har\n  screenshot click type select diff bench meta run smoke redact init\nFORMATS (positional or --format/-f)\n  json|yaml|markdown|csv|semantic\nOPTIONS\n  --timeout <ms>        page budget (added to --wait-for)\n  --wait-for <ms>       extra settle budget after load\n  --only-main-content   markdown of <main>/<article> only\n  --headers <json>      extra request headers as JSON, e.g. X-Api-Key: k pairs in braces\n  --token <jwt> --auth-config <path>  per-host auth (see ~/.config/dixie/auth.conf)\n  --no-js --allow-private --out <file>\n  --viewport <WxH> --text <str> (query filter) --user-agent <ua>\n  --samples <n> (bench)");
+            println!("dixie — DOM-level CLI browser for AI agents\nUSAGE\n  dixie [site] [format]                  scrape a site (defaults: render, json)\n  dixie <command> [url] [selector] [options]\nEXAMPLES\n  dixie https://example.com\n  dixie https://example.com markdown\n  dixie https://example.com --only-main-content\n  dixie render https://example.com --format json --wait-for 2000\nCOMMANDS\n  render links text query semantic snapshot structure forms a11y css-audit api har\n  screenshot click type select diff bench meta run smoke redact init\nFORMATS (positional, --format/-f, or --markdown)\n  json|yaml|markdown|csv|semantic\nOPTIONS\n  --timeout <ms>        page budget (added to --wait-for)\n  --wait-for <ms>       extra settle budget after load\n  --markdown            shorthand for --format markdown
+  --only-main-content   markdown of <main>/<article> only\n  --headers <json>      extra request headers as JSON, e.g. X-Api-Key: k pairs in braces\n  --token <jwt> --auth-config <path>  per-host auth (see ~/.config/dixie/auth.conf)\n  --no-js --allow-private --out <file>\n  --viewport <WxH> --text <str> (query filter) --user-agent <ua>\n  --samples <n> (bench)");
             0
         }
         "init" => {

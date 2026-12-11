@@ -70,6 +70,7 @@ Positional second argument or `--format`/`-f`: `json` | `yaml` | `markdown` | `c
 
 | Flag | Meaning |
 |---|---|
+| `--markdown` | Shorthand for `--format markdown` |
 | `--only-main-content` | Markdown of `<main>`/`<article>` only (implies markdown unless `--format` given later) |
 | `--wait-for <ms>` | Extra settle budget after load (added to `--timeout`) |
 | `--timeout <ms>` | Page budget in milliseconds (default 5000) |
