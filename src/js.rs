@@ -218,9 +218,21 @@ unsafe fn execute_injected_script(ctx: *mut JSContext, id: usize) {
     while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
 }
 
+// Run any sweep a JS mutation requested. Called at shallow stack points
+// (after each script/action/timer), never from inside a C callback chain:
+// the sweep evaluates page JS, and evaluating it nested inside a live
+// listener/dispatch frame is what exhausts the C stack on deep-recursing
+// real-world bundles (observed with googletagmanager gtag builds).
+unsafe fn flush_pending_sweep(ctx: *mut JSContext) {
+    loop {
+        if !with_state(|st| std::mem::take(&mut st.pending_sweep)) { break; }
+        sweep_injected_scripts(ctx);
+    }
+}
+
 // Scan the whole document (document order) for unexecuted live scripts that
 // JS inserted, and run them. Cheap pre-filtering happens at the mutation
-// hooks; this is only called when an insertion actually carried a script.
+// hooks; only insertions that actually carried a script set the flag.
 unsafe fn sweep_injected_scripts(ctx: *mut JSContext) {
     if with_state(|st| st.in_sweep) { return; }
     with_state(|st| st.in_sweep = true);
@@ -423,6 +435,18 @@ pub struct PageState {
     inj_executed: usize,
     inj_failed: usize,
     inj_label: usize,
+    // document/window-level event listeners, stored by type like element
+    // listeners (dup'd refs, freed at teardown)
+    doc_listeners: HashMap<String, Vec<JSValue>>,
+    win_listeners: HashMap<String, Vec<JSValue>>,
+    // the JS `document` object (dup'd ref) so document-level dispatch can
+    // call listeners with this = document
+    doc_obj: JSValue,
+    // a JS mutation inserted script(s); the sweep is deferred to the next
+    // flush point so it never evaluates JS from deep inside a C callback
+    // chain (listener call -> appendChild -> ... ), which exhausts the
+    // C stack when injected scripts recurse (real-world gtag builds do).
+    pending_sweep: bool,
 }
 
 impl PageState {
@@ -443,12 +467,14 @@ fn with_state<R>(f: impl FnOnce(&mut PageState) -> R) -> R {
 }
 
 unsafe extern "C" fn elem_finalizer(_rt: *mut JSRuntime, val: JSValue) {
-    if let Some(p) = STATE.try_with(|s| {
-        let b = s.borrow();
-        b.as_ref().map(|st| (st.element_class, val))
-    }).ok().flatten() {
-        let (cid, v) = p;
-        let opaque = JS_GetOpaque(v, cid);
+    // Never touch STATE here: finalizers run from inside JS_FreeValue, which
+    // can be called from within a with_state closure (e.g. removeEventListener
+    // freeing a stored listener); a RefCell borrow there would panic across
+    // the C boundary. The class id is a static set once per execute() before
+    // any wrapper exists, so read it directly.
+    let cid = ELEMENT_CLASS_ID;
+    if cid != 0 {
+        let opaque = JS_GetOpaque(val, cid);
         if !opaque.is_null() { drop(Box::from_raw(opaque as *mut usize)); }
     }
 }
@@ -560,7 +586,7 @@ unsafe extern "C" fn set_inner_html(ctx: *mut JSContext, this: JSValue, val: JSV
             let doc = st.doc();
             chain_connected(doc, id) && subtree_has_script(doc, id)
         });
-        if carries_script { sweep_injected_scripts(ctx); }
+        if carries_script { with_state(|st| st.pending_sweep = true); }
     }
     UNDEFINED
 }
@@ -706,7 +732,7 @@ unsafe extern "C" fn elem_append_child(ctx: *mut JSContext, this: JSValue, argc:
                 let doc = st.doc();
                 chain_connected(doc, parent) && subtree_has_script(doc, child)
             });
-            if carries_script { sweep_injected_scripts(ctx); }
+            if carries_script { with_state(|st| st.pending_sweep = true); }
         }
     }
     UNDEFINED
@@ -754,35 +780,170 @@ unsafe extern "C" fn elem_click(ctx: *mut JSContext, this: JSValue, argc: c_int,
 
 fn dispatch_click(ctx: *mut JSContext, id: usize) {
     unsafe {
-        let listeners: Vec<JSValue> = STATE.with(|s| {
-            let b = s.borrow();
-            b.as_ref().and_then(|st| st.listeners.get(&id)).cloned().unwrap_or_default()
+        // bubbling: target element listeners -> ancestor element listeners ->
+        // document "click" listeners -> window "click" listeners, with
+        // stopPropagation halting further levels.
+        let ancestors: Vec<usize> = with_state(|st| {
+            let doc = st.doc();
+            let mut out = Vec::new();
+            let mut cur = doc.nodes[id].parent;
+            while let Some(a) = cur {
+                if a == doc.root { break; }
+                if doc.nodes[a].kind == Kind::Element { out.push(a); }
+                cur = doc.nodes[a].parent;
+            }
+            out
         });
         let el = make_element(ctx, id);
-        for f in listeners {
-            let r = JS_Call(ctx, f, el, 0, std::ptr::null());
-            if is_error(ctx, r) { let e = exception_string(ctx); with_state(|st| st.errors.push(e)); }
-            JS_FreeValue(ctx, r);
+        let ev = make_event(ctx, "click", el, None);
+        let mut level_objs: Vec<JSValue> = vec![el];
+        for a in &ancestors { level_objs.push(make_element(ctx, *a)); }
+        let mut chain: Vec<usize> = vec![id];
+        chain.extend(ancestors);
+        let mut stopped = false;
+        for (i, node_id) in chain.iter().enumerate() {
+            let this_obj = level_objs[i];
+            let fns: Vec<JSValue> = with_state(|st| st.listeners.get(node_id).cloned().unwrap_or_default());
+            for f in fns {
+                let r = JS_Call(ctx, f, this_obj, 1, &ev);
+                if is_error(ctx, r) { let e = exception_string(ctx); with_state(|st| st.errors.push(e)); }
+                JS_FreeValue(ctx, r);
+            }
+            if event_flag(ctx, ev, "__stopped") { stopped = true; break; }
         }
-        JS_FreeValue(ctx, el);
-        // anchor navigation recorded for the driver
-        let href = with_state(|st| {
-            let n = &st.doc().nodes[id];
-            if n.tag == "a" { n.attr("href").map(|s| s.to_string()) } else { None }
-        });
-        if let Some(h) = href {
-            with_state(|st| {
-                let full = net::resolve(&st.base_url.clone(), &h);
-                st.nav = Some(full);
+        if !stopped { dispatch_doc_win_level(ctx, "click", ev); }
+        let prevented = event_flag(ctx, ev, "defaultPrevented");
+        for o in level_objs { JS_FreeValue(ctx, o); }
+        JS_FreeValue(ctx, ev);
+        // anchor navigation recorded for the driver (unless defaultPrevented)
+        if !prevented {
+            let href = with_state(|st| {
+                let n = &st.doc().nodes[id];
+                if n.tag == "a" { n.attr("href").map(|s| s.to_string()) } else { None }
             });
+            if let Some(h) = href {
+                with_state(|st| {
+                    let full = net::resolve(&st.base_url.clone(), &h);
+                    st.nav = Some(full);
+                });
+            }
         }
     }
 }
 
-unsafe extern "C" fn noop_listener_fn(_ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
-    // window/document addEventListener/removeEventListener: accepted, not
-    // dispatched (clicks on elements still work through elem listeners)
+unsafe extern "C" fn doc_add_listener(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 2 {
+        let ty = to_string(ctx, *argv);
+        let f = JS_DupValue(ctx, *argv.add(1));
+        with_state(|st| st.doc_listeners.entry(ty).or_default().push(f));
+    }
     UNDEFINED
+}
+unsafe extern "C" fn doc_remove_listener(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 2 {
+        let ty = to_string(ctx, *argv);
+        let want = *argv.add(1);
+        // removal matches by JSValue (tag+pointer) equality against the
+        // dup'd stored ref: same listener object, one registration removed
+        with_state(|st| {
+            if let Some(v) = st.doc_listeners.get_mut(&ty) {
+                if let Some(pos) = v.iter().position(|&x| x == want) {
+                    let removed = v.remove(pos);
+                    JS_FreeValue(ctx, removed);
+                }
+            }
+        });
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn win_add_listener(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 2 {
+        let ty = to_string(ctx, *argv);
+        let f = JS_DupValue(ctx, *argv.add(1));
+        with_state(|st| st.win_listeners.entry(ty).or_default().push(f));
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn win_remove_listener(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 2 {
+        let ty = to_string(ctx, *argv);
+        let want = *argv.add(1);
+        // same JSValue-equality semantics as doc_remove_listener
+        with_state(|st| {
+            if let Some(v) = st.win_listeners.get_mut(&ty) {
+                if let Some(pos) = v.iter().position(|&x| x == want) {
+                    let removed = v.remove(pos);
+                    JS_FreeValue(ctx, removed);
+                }
+            }
+        });
+    }
+    UNDEFINED
+}
+
+// INIT_SCRIPT defines __dixieMakeEvent(type, target, key): a real JS event
+// object {type, target, bubbles, cancelable, defaultPrevented, __stopped,
+// key, preventDefault(), stopPropagation()}.
+unsafe fn make_event(ctx: *mut JSContext, typ: &str, target: JSValue, key: Option<&str>) -> JSValue {
+    let g = JS_GetGlobalObject(ctx);
+    let fname = std::ffi::CString::new("__dixieMakeEvent").unwrap();
+    let f = JS_GetPropertyStr(ctx, g, fname.as_ptr());
+    JS_FreeValue(ctx, g);
+    let argv = [new_string(ctx, typ), JS_DupValue(ctx, target), new_string(ctx, key.unwrap_or(""))];
+    let ev = JS_Call(ctx, f, UNDEFINED, 3, argv.as_ptr());
+    JS_FreeValue(ctx, f);
+    JS_FreeValue(ctx, argv[0]);
+    JS_FreeValue(ctx, argv[1]);
+    JS_FreeValue(ctx, argv[2]);
+    ev
+}
+
+unsafe fn event_flag(ctx: *mut JSContext, ev: JSValue, prop: &str) -> bool {
+    let name = std::ffi::CString::new(prop).unwrap();
+    let v = JS_GetPropertyStr(ctx, ev, name.as_ptr());
+    let b = tag_of(v) == 1 && (v & 0xFFFF_FFFF) != 0;
+    JS_FreeValue(ctx, v);
+    b
+}
+
+// document-then-window dispatch of an already-built event; listener
+// exceptions are recorded, and stopPropagation halts before the window level.
+unsafe fn dispatch_doc_win_level(ctx: *mut JSContext, typ: &str, ev: JSValue) {
+    let doc_obj = with_state(|st| st.doc_obj);
+    let doc_fns: Vec<JSValue> = with_state(|st| st.doc_listeners.get(typ).cloned().unwrap_or_default());
+    for f in doc_fns {
+        let r = JS_Call(ctx, f, doc_obj, 1, &ev);
+        if is_error(ctx, r) { let e = exception_string(ctx); with_state(|st| st.errors.push(e)); }
+        JS_FreeValue(ctx, r);
+    }
+    if event_flag(ctx, ev, "__stopped") { return; }
+    let win_fns: Vec<JSValue> = with_state(|st| st.win_listeners.get(typ).cloned().unwrap_or_default());
+    if win_fns.is_empty() { return; }
+    let g = JS_GetGlobalObject(ctx);
+    for f in win_fns {
+        let r = JS_Call(ctx, f, g, 1, &ev);
+        if is_error(ctx, r) { let e = exception_string(ctx); with_state(|st| st.errors.push(e)); }
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, g);
+}
+
+unsafe fn dispatch_scroll(ctx: *mut JSContext) {
+    let doc_obj = with_state(|st| st.doc_obj);
+    let ev = make_event(ctx, "scroll", doc_obj, None);
+    dispatch_doc_win_level(ctx, "scroll", ev);
+    JS_FreeValue(ctx, ev);
+}
+
+unsafe fn dispatch_keydown(ctx: *mut JSContext, key: &str) {
+    // target = document.body if present, else the document object
+    let (doc_obj, body) = with_state(|st| (st.doc_obj, st.doc().body()));
+    let made_wrapper = body.is_some();
+    let target = match body { Some(id) => make_element(ctx, id), None => doc_obj };
+    let ev = make_event(ctx, "keydown", target, Some(key));
+    dispatch_doc_win_level(ctx, "keydown", ev);
+    JS_FreeValue(ctx, ev);
+    if made_wrapper { JS_FreeValue(ctx, target); }
 }
 unsafe extern "C" fn doc_get_head(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
     match with_state(|st| st.doc().find_first("head")) {
@@ -960,11 +1121,14 @@ globalThis.XMLHttpRequest = class { open(m,u){this._u=u;} setRequestHeader(){} s
 globalThis.MessageChannel = class { constructor(){ const ch={}; this.port1={postMessage:(m)=>{ setTimeout(()=>{ if(ch.onmessage) ch.onmessage({data:m}); },0); }}; this.port2={postMessage:(m)=>{ setTimeout(()=>{ if(this.port1.onmessage) this.port1.onmessage({data:m}); },0); }}; this.port1._ch=ch; } };
 globalThis.ResizeObserver = class { observe(){} unobserve(){} disconnect(){} };
 globalThis.IntersectionObserver = class { constructor(cb){ this._cb=cb; } observe(el){ if(this._cb) this._cb([{isIntersecting:true,target:el,intersectionRatio:1}], this); } unobserve(){} disconnect(){} };
+globalThis.__dixieMakeEvent = function(type, target, key){ return { type, target, bubbles:true, cancelable:true, defaultPrevented:false, __stopped:false, key, preventDefault(){ this.defaultPrevented=true; }, stopPropagation(){ this.__stopped=true; } }; };
 "#;
 
 #[derive(Clone, Debug)]
 pub enum Action {
     Click(String),
+    Scroll,
+    KeyDown(String),
 }
 
 pub struct RunOpts {
@@ -1028,6 +1192,10 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 inj_executed: 0,
                 inj_failed: 0,
                 inj_label: 0,
+                doc_listeners: HashMap::new(),
+                win_listeners: HashMap::new(),
+                doc_obj: UNDEFINED,
+                pending_sweep: false,
             }));
         });
         JS_SetInterruptHandler(rt, Some(interrupt), std::ptr::null_mut());
@@ -1050,8 +1218,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         set_fn(ctx, global, "__storeSet", store_set, 2);
         set_fn(ctx, global, "__storeRemove", store_remove, 1);
         set_fn(ctx, global, "matchMedia", match_media_fn, 1);
-        set_fn(ctx, global, "addEventListener", noop_listener_fn, 2);
-        set_fn(ctx, global, "removeEventListener", noop_listener_fn, 2);
+        set_fn(ctx, global, "addEventListener", win_add_listener, 2);
+        set_fn(ctx, global, "removeEventListener", win_remove_listener, 2);
         set_fn(ctx, global, "getComputedStyle", computed_style_fn, 1);
         // navigator / location
         let nav = JS_NewObject(ctx);
@@ -1071,8 +1239,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         // document
         let document = JS_NewObject(ctx);
         set_fn(ctx, document, "getElementById", doc_get_by_id, 1);
-        set_fn(ctx, document, "addEventListener", noop_listener_fn, 2);
-        set_fn(ctx, document, "removeEventListener", noop_listener_fn, 2);
+        set_fn(ctx, document, "addEventListener", doc_add_listener, 2);
+        set_fn(ctx, document, "removeEventListener", doc_remove_listener, 2);
         define_getset(ctx, document, "head", doc_get_head, None);
         set_fn(ctx, document, "querySelectorAll", doc_query_all, 1);
         set_fn(ctx, document, "querySelector", doc_query_one, 1);
@@ -1081,6 +1249,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         define_getset(ctx, document, "title", doc_get_title, Some(doc_set_title));
         define_getset(ctx, document, "body", doc_get_body, None);
         define_getset(ctx, document, "documentElement", doc_get_root_el, None);
+        with_state(|st| st.doc_obj = JS_DupValue(ctx, document));
         {
             let n = std::ffi::CString::new("document").unwrap();
             JS_SetPropertyStr(ctx, global, n.as_ptr(), document);
@@ -1118,6 +1287,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
             JS_FreeValue(ctx, r);
             let mut pctx: *mut JSContext = ctx;
             while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+            flush_pending_sweep(ctx);
         }
 
         // actions (click selectors)
@@ -1129,8 +1299,20 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                     let mut pctx: *mut JSContext = ctx;
                     while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
                 }
+                Action::Scroll => {
+                    dispatch_scroll(ctx);
+                    let mut pctx: *mut JSContext = ctx;
+                    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+                }
+                Action::KeyDown(k) => {
+                    dispatch_keydown(ctx, k);
+                    let mut pctx: *mut JSContext = ctx;
+                    while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+                }
             }
         }
+
+        flush_pending_sweep(ctx);
 
         // timer pump (timeouts + one round of intervals), bounded by deadline & rounds
         for _round in 0..100 {
@@ -1150,6 +1332,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 for a in &args { JS_FreeValue(ctx, *a); }
                 let mut pctx: *mut JSContext = ctx;
                 while JS_ExecutePendingJob(rt, &mut pctx) > 0 {}
+                flush_pending_sweep(ctx);
             }
         }
 
@@ -1173,6 +1356,9 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
             let mut vals: Vec<JSValue> = Vec::new();
             if let Some(st) = b.as_mut() {
                 for (_, vec) in st.listeners.drain() { vals.extend(vec); }
+                for (_, vec) in st.doc_listeners.drain() { vals.extend(vec); }
+                for (_, vec) in st.win_listeners.drain() { vals.extend(vec); }
+                vals.push(st.doc_obj);
                 let timers: Vec<(JSValue, Vec<JSValue>)> = std::mem::take(&mut st.timers);
                 for (f, args) in timers { vals.push(f); vals.extend(args); }
             }
@@ -1318,5 +1504,54 @@ mod tests {
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
         let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
         assert!(out.errors.iter().any(|e| e.contains("exceeded 20 rounds")), "errors: {:?}", out.errors);
+    }
+
+    #[test]
+    fn click_bubbles_to_document_listener() {
+        let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body><div id=\"l\">x</div></body></html>");
+        let code = "document.addEventListener('click', function(){ document.title='bubbled'; }); document.getElementById('l').click();";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.failed, 0, "errors: {:?}", out.errors);
+        assert_eq!(doc.title(), "bubbled");
+    }
+
+    #[test]
+    fn stop_propagation_blocks_document_listener() {
+        let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body><div id=\"l\">x</div></body></html>");
+        let code = "var el=document.getElementById('l'); el.addEventListener('click', function(e){ e.stopPropagation(); document.title='elem ran'; }); document.addEventListener('click', function(){ document.title='doc ran'; }); el.click();";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(out.failed, 0, "errors: {:?}", out.errors);
+        assert_eq!(doc.title(), "elem ran");
+    }
+
+    #[test]
+    fn scroll_action_fires_doc_and_window() {
+        let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body></body></html>");
+        let code = "document.addEventListener('scroll', function(){ document.title='doc scrolled'; }); window.addEventListener('scroll', function(){ document.body.setAttribute('data-scrolled','1'); });";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![Action::Scroll] });
+        assert_eq!(doc.title(), "doc scrolled");
+        let body = doc.find_first("body").expect("body");
+        assert_eq!(doc.nodes[body].attr("data-scrolled"), Some("1"));
+    }
+
+    #[test]
+    fn keydown_action_reaches_window_listener() {
+        let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body></body></html>");
+        let code = "window.addEventListener('keydown', function(e){ if(e.key==='Enter'){ document.title='enter hit'; } });";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![Action::KeyDown("Enter".to_string())] });
+        assert_eq!(doc.title(), "enter hit");
+    }
+
+    #[test]
+    fn removed_doc_listener_not_dispatched() {
+        let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body><div id=\"l\">x</div></body></html>");
+        let code = "function h(){ document.title='fired'; } document.addEventListener('click', h); document.removeEventListener('click', h); document.getElementById('l').click();";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        assert_eq!(doc.title(), "base");
     }
 }

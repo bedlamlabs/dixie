@@ -36,7 +36,7 @@ fn parse_args(argv: &[String]) -> Opts {
         user_agent: String::new(), text_filter: String::new(), out: String::new(),
         viewport_w: 1280, viewport_h: 0, samples: 5,
     };
-    let commands = ["render","links","text","query","screenshot","semantic","snapshot","structure","forms","a11y","api","har","diff","bench","meta","click","type","select","run","smoke","init","redact","css-audit","expected-calls","mock-record","mock-replay","inspect","component","fidelity","lighthouse"];
+    let commands = ["render","links","text","query","screenshot","semantic","snapshot","structure","forms","a11y","api","har","diff","bench","meta","click","type","select","scroll","keypress","run","smoke","init","redact","css-audit","expected-calls","mock-record","mock-replay","inspect","component","fidelity","lighthouse"];
     let mut i = 0;
     if !argv.is_empty() {
         let first = &argv[0];
@@ -625,7 +625,7 @@ fn run(o: &Opts) -> i32 {
             println!("{{\"command\": {}, \"status\": \"unimplemented\"}}", jstr(&o.command));
             2
         }
-        "render" | "links" | "text" | "query" | "screenshot" | "semantic" | "snapshot" | "structure" | "forms" | "a11y" | "css-audit" | "api" | "har" | "meta" | "click" | "type" | "select" => {
+        "render" | "links" | "text" | "query" | "screenshot" | "semantic" | "snapshot" | "structure" | "forms" | "a11y" | "css-audit" | "api" | "har" | "meta" | "click" | "type" | "select" | "scroll" | "keypress" => {
             if o.url.is_empty() {
                 eprintln!("dixie: {} requires a URL", o.command);
                 return 1;
@@ -643,6 +643,13 @@ fn run_page_command(o: &Opts) -> i32 {
     let mut actions: Vec<js::Action> = Vec::new();
     if o.command == "click" && !o.selector.is_empty() {
         actions.push(js::Action::Click(o.selector.clone()));
+    }
+    if o.command == "scroll" {
+        actions.push(js::Action::Scroll);
+    }
+    if o.command == "keypress" {
+        let key = if o.selector.is_empty() { "Enter".to_string() } else { o.selector.clone() };
+        actions.push(js::Action::KeyDown(key));
     }
     // type/select mutate the value attribute before JS runs would be ideal; applied post-load pre-output here.
     let mut loaded = match load_page(&o.url, o, actions) {
