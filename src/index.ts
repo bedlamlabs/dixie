@@ -5,7 +5,7 @@
  * by the build loop. Each round adds a new capability.
  */
 
-export const VERSION = '3.0.0';
+export const VERSION = '1.0.0';
 
 // Round 1: Node tree structure
 export { Node } from './nodes/Node';

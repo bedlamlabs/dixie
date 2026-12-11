@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (cargo test + build + smoke)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: Cargo test
+        run: cargo test
+      - name: Cargo build (release)
+        run: cargo build --release
+      - name: Smoke — version, help, bare + positional + legacy forms
+        run: |
+          ./target/release/dixie --version
+          ./target/release/dixie --help | head -5
+          ./target/release/dixie https://example.com --timeout 15000 | head -c 200; echo
+          ./target/release/dixie https://example.com markdown --timeout 15000 | head -3
+          ./target/release/dixie render https://example.com --format json --timeout 15000 | head -c 200; echo
+          ./target/release/dixie links https://example.com --format json --no-js --timeout 15000 | head -c 200; echo
+          node bin/dixie.cjs --version
+          node bin/dixie.cjs https://example.com markdown --timeout 15000 | head -3
+
+  node:
+    name: Node (library build + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - name: Build dist bundles (Scout pins these artifacts)
+        run: npm run build
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Tests (vitest)
+        run: npm test

@@ -134,7 +134,7 @@
       ],
       "hazards": [
         "snapshot, mock-record and mock-replay have modules under src/cli/commands/ and are listed Full in the README, but are NOT in COMMAND_LOADERS: `dixie snapshot` exits 3 UNKNOWN_COMMAND (checked 2026-12-01).",
-        "VERSION in src/index.ts is '3.0.0' while package.json is 0.4.0; --version prints 3.0.0.",
+        "Versions unified at 1.0.0 in 2026-12 rollout: package.json, src/index.ts VERSION, and the native binary all report 1.0.0 (--version prints 'dixie 1.0.0').",
         "packages/dixie/bin/dixie.ts is an older copy of bin/dixie.ts (no flushed write, no formatOutput); nothing in the root package.json points at it.",
         "--har, --out, --parallel, --verbose, --bail, --no-color are parsed but only some commands read them (args.harFile is read only by mock-replay, which is unregistered)."
       ],

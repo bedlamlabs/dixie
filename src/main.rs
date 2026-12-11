@@ -21,6 +21,9 @@ struct Opts {
     auth_path: String,
     auth: Vec<AuthEntry>,
     timeout_ms: u64,
+    wait_for_ms: u64,
+    only_main_content: bool,
+    headers: Vec<(String, String)>,
     no_js: bool,
     allow_private: bool,
     user_agent: String,
@@ -31,10 +34,43 @@ struct Opts {
     samples: u32,
 }
 
+/// Parse a JSON object of headers: {"X-Api-Key":"k","Accept":"text/html"}.
+/// Deliberately tiny hand parser (no serde in this binary): collects
+/// string literals pairwise across ':' separators.
+fn parse_headers_json(s: &str) -> Vec<(String, String)> {
+    let mut lits: Vec<(usize, String)> = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut out = String::new();
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() { i += 1; }
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            lits.push((start, out));
+        }
+        i += 1;
+    }
+    let mut pairs = Vec::new();
+    let mut k = 0;
+    while k + 1 < lits.len() {
+        let between = &s[lits[k].0..lits[k + 1].0];
+        if between.contains(':') {
+            pairs.push((lits[k].1.clone(), lits[k + 1].1.clone()));
+            k += 2;
+        } else { k += 1; }
+    }
+    pairs
+}
+
 fn parse_args(argv: &[String]) -> Opts {
     let mut o = Opts {
         command: "render".into(), format: "json".into(), url: String::new(), selector: String::new(),
-        rest: vec![], token: String::new(), auth_path: String::new(), auth: vec![], timeout_ms: 5000, no_js: false, allow_private: false,
+        rest: vec![], token: String::new(), auth_path: String::new(), auth: vec![], timeout_ms: 5000, wait_for_ms: 0, only_main_content: false, headers: vec![], no_js: false, allow_private: false,
         user_agent: String::new(), text_filter: String::new(), out: String::new(),
         viewport_w: 1280, viewport_h: 0, samples: 5,
     };
@@ -62,7 +98,11 @@ fn parse_args(argv: &[String]) -> Opts {
             if *i + 1 < argv.len() { *i += 1; argv[*i].clone() } else { let _ = o; String::new() }
         };
         match a.as_str() {
-            "--format" => o.format = next_val(&mut o.clone(), &mut i),
+            "--format" | "-f" => o.format = next_val(&mut o.clone(), &mut i),
+            "--only-main-content" => { o.only_main_content = true; if o.format == "json" { o.format = "markdown".into(); } }
+            "--wait-for" => { let v = next_val(&mut o.clone(), &mut i); o.wait_for_ms = v.parse().unwrap_or(0); }
+            "--mode" => { let _ = next_val(&mut o.clone(), &mut i); } // accepted for command-line compatibility (console/errors sections are always present in JSON output)
+            "--headers" => { let v = next_val(&mut o.clone(), &mut i); o.headers.extend(parse_headers_json(&v)); }
             "--token" => o.token = next_val(&mut o.clone(), &mut i),
             "--auth-config" => o.auth_path = next_val(&mut o.clone(), &mut i),
             "--timeout" => { let v = next_val(&mut o.clone(), &mut i); o.timeout_ms = v.parse().unwrap_or(5000); }
@@ -87,10 +127,14 @@ fn parse_args(argv: &[String]) -> Opts {
                 if let Some(v) = a.strip_prefix("--format=") { o.format = v.into(); }
                 else if let Some(v) = a.strip_prefix("--text=") { o.text_filter = v.into(); }
                 else if let Some(v) = a.strip_prefix("--timeout=") { o.timeout_ms = v.parse().unwrap_or(5000); }
+                else if let Some(v) = a.strip_prefix("--wait-for=") { o.wait_for_ms = v.parse().unwrap_or(0); }
+                else if a.starts_with("--mode=") { } // see --mode above
+                else if let Some(v) = a.strip_prefix("--headers=") { o.headers.extend(parse_headers_json(v)); }
                 else if let Some(v) = a.strip_prefix("--token=") { o.token = v.into(); }
                 else if let Some(v) = a.strip_prefix("--auth-config=") { o.auth_path = v.into(); }
                 else if a.starts_with("--") { o.rest.push(a.clone()); }
                 else if o.url.is_empty() && (a.starts_with("http") || a.starts_with("data:") || a.starts_with("file://") || a == "-" || std::path::Path::new(a).exists()) { o.url = a.clone(); }
+                else if o.command == "render" && o.selector.is_empty() && matches!(a.as_str(), "json" | "yaml" | "markdown" | "csv" | "semantic") { o.format = a.clone(); }
                 else if o.selector.is_empty() { o.selector = a.clone(); }
                 else { o.rest.push(a.clone()); }
             }
@@ -784,13 +828,16 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         let h = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
         (h, input.to_string())
     } else if input.starts_with("http://") || input.starts_with("https://") {
-        let headers = auth_headers_for(input, &resolved_auth);
+        let mut headers = auth_headers_for(input, &resolved_auth);
+        for (k, v) in &o.headers {
+            if !headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) { headers.push((k.clone(), v.clone())); }
+        }
         let mut nopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers, block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![], deadline: None, byte_budget: None };
         // DIXIE_NO_SPECULATION: diagnostic switch (dx1 V4 candidate-1
         // falsification) — disables streaming speculation only; ordinary
         // document-confirmed parallel fetching is preserved.
         if !o.no_js && std::env::var_os("DIXIE_NO_SPECULATION").is_none() {
-            let sopts_spec = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![], deadline: None, byte_budget: None };
+            let sopts_spec = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: o.headers.clone(), block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![], deadline: None, byte_budget: None };
             let sc = std::sync::Arc::new(std::sync::Mutex::new(SpecState::new(input.to_string(), sopts_spec, resolved_auth.clone())));
             let hook = {
                 let sc = sc.clone();
@@ -1005,7 +1052,7 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
             if !prefetched.is_empty() { js::prime_module_cache(prefetched); }
         }
         if !scripts.is_empty() || !actions.is_empty() {
-            let jopts = js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions, auth: resolved_auth.clone() };
+            let jopts = js::RunOpts { timeout_ms: o.timeout_ms + o.wait_for_ms, allow_private: o.allow_private, actions, auth: resolved_auth.clone() };
             let t_exec = Instant::now();
             let outcome = js::execute(&mut doc, &scripts, &final_url, &jopts);
             if phase_timing { eprintln!("[timing] js_execute={}ms ({} scripts)", t_exec.elapsed().as_millis(), scripts.len()); }
@@ -1190,7 +1237,7 @@ fn page_yaml(page: &Page) -> String {
     s
 }
 
-fn page_markdown(doc: &Doc) -> String {
+fn markdown_subtree(doc: &Doc, root: usize) -> String {
     fn inline(doc: &Doc, id: usize, out: &mut String) {
         let n = &doc.nodes[id];
         match n.kind {
@@ -1263,8 +1310,25 @@ fn page_markdown(doc: &Doc) -> String {
         for c in n.children.clone() { block(doc, c, out); }
     }
     let mut out = String::new();
-    block(doc, doc.root, &mut out);
+    block(doc, root, &mut out);
     out
+}
+
+fn page_markdown(doc: &Doc) -> String {
+    markdown_subtree(doc, doc.root)
+}
+
+/// Firecrawl-style main-content markdown: render from the first
+/// <main>, else <article>, else the whole page.
+fn page_main_markdown(doc: &Doc) -> String {
+    for tag in ["main", "article"] {
+        for id in doc.walk(doc.root) {
+            if doc.nodes[id].tag == tag {
+                return markdown_subtree(doc, id);
+            }
+        }
+    }
+    page_markdown(doc)
 }
 
 fn semantic_view(doc: &Doc, title: &str) -> String {
@@ -1320,9 +1384,9 @@ fn main() {
 
 fn run(o: &Opts) -> i32 {
     match o.command.as_str() {
-        "--version" => { println!("dixie {VERSION} (rust; quickjs vendored)"); 0 }
+        "--version" => { println!("dixie {VERSION}"); 0 }
         "--help" | "-h" | "help" => {
-            println!("DIXIE (Rust) — DOM-level CLI browser for AI agents\nUSAGE\n  dixie <command> [url] [selector] [options]\n  dixie <url>                      (defaults to render)\nCOMMANDS\n  render links text query semantic snapshot structure forms a11y css-audit api har\n  screenshot click type select diff bench meta run smoke redact init\nFORMATS\n  --format json|yaml|markdown|csv|semantic\nOPTIONS\n  --timeout <ms> --token <jwt> --no-js --allow-private --out <file>\n  --viewport <WxH> --text <str> (query filter) --user-agent <ua>\n  --samples <n> (bench)");
+            println!("dixie — DOM-level CLI browser for AI agents\nUSAGE\n  dixie [site] [format]                  scrape a site (defaults: render, json)\n  dixie <command> [url] [selector] [options]\nEXAMPLES\n  dixie https://example.com\n  dixie https://example.com markdown\n  dixie https://example.com --only-main-content\n  dixie render https://example.com --format json --wait-for 2000\nCOMMANDS\n  render links text query semantic snapshot structure forms a11y css-audit api har\n  screenshot click type select diff bench meta run smoke redact init\nFORMATS (positional or --format/-f)\n  json|yaml|markdown|csv|semantic\nOPTIONS\n  --timeout <ms>        page budget (added to --wait-for)\n  --wait-for <ms>       extra settle budget after load\n  --only-main-content   markdown of <main>/<article> only\n  --headers <json>      extra request headers as JSON, e.g. X-Api-Key: k pairs in braces\n  --token <jwt> --auth-config <path>  per-host auth (see ~/.config/dixie/auth.conf)\n  --no-js --allow-private --out <file>\n  --viewport <WxH> --text <str> (query filter) --user-agent <ua>\n  --samples <n> (bench)");
             0
         }
         "init" => {
@@ -1520,13 +1584,13 @@ fn run_page_command(o: &Opts) -> i32 {
             0
         }
         "meta" => {
-            println!("{{\"version\": {}, \"url\": {}, \"title\": {}, \"elements\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"renderMs\": {}, \"parseMs\": {}, \"engine\": \"rust+quickjs\"}}", jstr(VERSION), jstr(&loaded.final_url), jstr(&page.title), page.element_count, loaded.scripts_executed, loaded.scripts_failed, loaded.render_ms, loaded.parse_ms);
+            println!("{{\"version\": {}, \"url\": {}, \"title\": {}, \"elements\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"renderMs\": {}, \"parseMs\": {}, \"engine\": \"dixie\"}}", jstr(VERSION), jstr(&loaded.final_url), jstr(&page.title), page.element_count, loaded.scripts_executed, loaded.scripts_failed, loaded.render_ms, loaded.parse_ms);
             0
         }
         "snapshot" => {
             let out_s = match o.format.as_str() {
                 "yaml" => page_yaml(&page),
-                "markdown" => page_markdown(&loaded.doc),
+                "markdown" => if o.only_main_content { page_main_markdown(&loaded.doc) } else { page_markdown(&loaded.doc) },
                 _ => page_json(&loaded, &page),
             };
             if o.out.is_empty() { println!("{out_s}"); } else { std::fs::write(&o.out, &out_s).ok(); println!("{{\"command\":\"snapshot\",\"out\":{}}}", jstr(&o.out)); }
@@ -1536,7 +1600,7 @@ fn run_page_command(o: &Opts) -> i32 {
         _ => {
             match o.format.as_str() {
                 "yaml" => print!("{}", page_yaml(&page)),
-                "markdown" => print!("{}", page_markdown(&loaded.doc)),
+                "markdown" => print!("{}", if o.only_main_content { page_main_markdown(&loaded.doc) } else { page_markdown(&loaded.doc) }),
                 "semantic" => print!("{}", semantic_view(&loaded.doc, &page.title)),
                 "csv" => {
                     println!("href,text");

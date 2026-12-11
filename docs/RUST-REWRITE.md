@@ -47,7 +47,7 @@ URLs; TS Dixie wins wall-clock there but pays a ~70MB Node floor per
 spawn and emits 33–36KB JSON vs Lightpanda's 5–8.5KB markdown. Network
 (curl) is 55–219ms of every engine.
 
-**Budget gate** (per scenario, in `bench/bench.py`): dixie-rust wall and
+**Budget gate** (per scenario, in `bench/bench.py`): dixie wall and
 RSS each ≤ 25% of mean(Chrome, Lightpanda-best-mode, Dixie-TS), plus
 ceilings startup ≤15ms, RSS ≤25MB static / ≤35MB JS-heavy.
 

@@ -17840,7 +17840,7 @@ var init_src = __esm({
     init_redact();
     init_sse();
     init_websocket();
-    VERSION = "3.0.0";
+    VERSION = "1.0.0";
   }
 });
 
