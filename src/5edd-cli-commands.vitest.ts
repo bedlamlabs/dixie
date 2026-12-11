@@ -6,7 +6,7 @@ import { describe, it, expect } from 'vitest';
 describe('5edd: mock-record execute() — HAR entry quality', () => {
   it('recorded entries have correct mimeType from response headers, not hardcoded json', async () => {
     const { execute } = await import('./cli/commands/mock-record');
-    const html = `<html><body><script>fetch('/page.html')</script></body></html>`;
+    const html = `<html><body><script>fetch('/page.html').catch(()=>{})</script></body></html>`;
     const dataUrl = `data:text/html,${encodeURIComponent(html)}`;
     const result = await execute({ url: dataUrl, _: ['mock-record'], format: 'json' } as any);
     expect(result.exitCode).toBe(0);

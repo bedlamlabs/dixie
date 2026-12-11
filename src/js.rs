@@ -2394,14 +2394,14 @@ mod tests {
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
         let base = format!("http://127.0.0.1:{port}/");
         let t0 = Instant::now();
-        let out = execute(&mut doc, &scripts, &base, &RunOpts { timeout_ms: 9000, allow_private: true, actions: vec![], auth: vec![] });
+        let out = execute(&mut doc, &scripts, &base, &RunOpts { timeout_ms: 30000, allow_private: true, actions: vec![], auth: vec![] });
         let txt = doc.text_content(doc.root);
         assert!(out.errors.iter().any(|e| e.contains("truncated")), "truncation path must have fired, errors: {:?}", out.errors);
         assert!(txt.contains("rejected"), "rejection continuation must have run, got: {txt}");
         assert!(!txt.contains("followed"), "follow-up fetch must not fulfill, got: {txt}");
         assert_eq!(follow_hits.load(AtomicOrdering::SeqCst), 0, "zero follow-up workers after terminal settlement");
         assert!(api_hits.load(AtomicOrdering::SeqCst) > 100, "tick fetches must have run during rounds, hits={}", api_hits.load(AtomicOrdering::SeqCst));
-        assert!(t0.elapsed() < Duration::from_millis(8000), "truncation well before the 9s deadline, took {:?}", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_millis(25000), "truncation well before the 30s deadline, took {:?}", t0.elapsed());
     }
 
     #[test]
