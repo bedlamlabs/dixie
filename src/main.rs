@@ -76,9 +76,13 @@ fn parse_args(argv: &[String]) -> Opts {
     };
     let commands = ["render","links","text","query","screenshot","semantic","snapshot","structure","forms","a11y","api","har","diff","bench","meta","click","type","select","scroll","keypress","run","smoke","init","redact","css-audit","expected-calls","mock-record","mock-replay","inspect","component","fidelity","lighthouse"];
     let mut i = 0;
+    if argv.is_empty() {
+        o.command = "--help".into();
+        return o;
+    }
     if !argv.is_empty() {
         let first = &argv[0];
-        if first == "--version" || first == "--help" || first == "-h" {
+        if first == "--version" || first == "--help" || first == "-h" || first == "-help" {
             o.command = first.clone();
             return o;
         } else if commands.contains(&first.as_str()) {
@@ -101,6 +105,7 @@ fn parse_args(argv: &[String]) -> Opts {
             "--format" | "-f" => o.format = next_val(&mut o.clone(), &mut i),
             "--only-main-content" => { o.only_main_content = true; if o.format == "json" { o.format = "markdown".into(); } }
             "--wait-for" => { let v = next_val(&mut o.clone(), &mut i); o.wait_for_ms = v.parse().unwrap_or(0); }
+            "-h" | "--help" | "-help" => { o.command = "--help".into(); return o; }
             "--mode" => { let _ = next_val(&mut o.clone(), &mut i); } // accepted for command-line compatibility (console/errors sections are always present in JSON output)
             "--headers" => { let v = next_val(&mut o.clone(), &mut i); o.headers.extend(parse_headers_json(&v)); }
             "--token" => o.token = next_val(&mut o.clone(), &mut i),
@@ -1385,7 +1390,7 @@ fn main() {
 fn run(o: &Opts) -> i32 {
     match o.command.as_str() {
         "--version" => { println!("dixie {VERSION}"); 0 }
-        "--help" | "-h" | "help" => {
+        "--help" | "-h" | "-help" | "help" => {
             println!("dixie — DOM-level CLI browser for AI agents\nUSAGE\n  dixie [site] [format]                  scrape a site (defaults: render, json)\n  dixie <command> [url] [selector] [options]\nEXAMPLES\n  dixie https://example.com\n  dixie https://example.com markdown\n  dixie https://example.com --only-main-content\n  dixie render https://example.com --format json --wait-for 2000\nCOMMANDS\n  render links text query semantic snapshot structure forms a11y css-audit api har\n  screenshot click type select diff bench meta run smoke redact init\nFORMATS (positional or --format/-f)\n  json|yaml|markdown|csv|semantic\nOPTIONS\n  --timeout <ms>        page budget (added to --wait-for)\n  --wait-for <ms>       extra settle budget after load\n  --only-main-content   markdown of <main>/<article> only\n  --headers <json>      extra request headers as JSON, e.g. X-Api-Key: k pairs in braces\n  --token <jwt> --auth-config <path>  per-host auth (see ~/.config/dixie/auth.conf)\n  --no-js --allow-private --out <file>\n  --viewport <WxH> --text <str> (query filter) --user-agent <ua>\n  --samples <n> (bench)");
             0
         }
