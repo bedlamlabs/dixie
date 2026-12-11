@@ -741,17 +741,33 @@ fn layout_block(doc: &Doc, rules: &[Rule], id: usize, x: i32, y: i32, avail_w: i
         *cy = line_top + line_h as i32;
     };
 
-    for child in n.children.clone() {
-        let c = &doc.nodes[child];
-        if c.kind == Kind::Element && BLOCK_TAGS.contains(&c.tag.as_str()) {
-            flush(lay, &mut inline_buf, &mut cy, font);
-            let ch = layout_block(doc, rules, child, cx, cy, content_w, fs, lay, font);
-            cy += ch;
-        } else if c.kind == Kind::Text || c.kind == Kind::Element {
-            collect_inline(doc, rules, child, fs, color, &mut inline_buf, lay, cx, cy, content_w, font);
+    let disp = if n.kind == Kind::Element { computed(doc, rules, id, "display") } else { None };
+    let is_flex = matches!(disp.as_deref(), Some("flex") | Some("inline-flex"));
+
+    if is_flex {
+        // Flexbox subset: `inline-flex` renders as block-level flex (no real inline
+        // level yet). column / column-reverse stack items like block flow but honor
+        // align-items; anything else (row, row-reverse, unset) lays out as a single
+        // no-wrap row (flex-wrap ignored).
+        let dir = computed(doc, rules, id, "flex-direction").map(|d| d.trim().to_lowercase()).unwrap_or_default();
+        cy = if dir.contains("column") {
+            layout_flex_column(doc, rules, id, cx, cy, content_w, fs, color, lay, font)
+        } else {
+            layout_flex_row(doc, rules, id, cx, cy, content_w, fs, color, lay, font)
+        };
+    } else {
+        for child in n.children.clone() {
+            let c = &doc.nodes[child];
+            if c.kind == Kind::Element && BLOCK_TAGS.contains(&c.tag.as_str()) {
+                flush(lay, &mut inline_buf, &mut cy, font);
+                let ch = layout_block(doc, rules, child, cx, cy, content_w, fs, lay, font);
+                cy += ch;
+            } else if c.kind == Kind::Text || c.kind == Kind::Element {
+                collect_inline(doc, rules, child, fs, color, &mut inline_buf, lay, cx, cy, content_w, font);
+            }
         }
+        flush(lay, &mut inline_buf, &mut cy, font);
     }
-    flush(lay, &mut inline_buf, &mut cy, font);
 
     let total_h = (cy - y0) + pb as i32;
     let total_w = content_w + pl as i32 + pr as i32;
@@ -763,6 +779,286 @@ fn layout_block(doc: &Doc, rules: &[Rule], id: usize, x: i32, y: i32, avail_w: i
         lay.backgrounds.push(((bx, y0, total_w, 2), (128, 128, 128)));
     }
     total_h + mb as i32
+}
+
+// ---------- Flexbox subset ----------
+//
+// Supported: display:flex / inline-flex (treated identically), flex-direction
+// row (default; row-reverse renders as row) and column (column-reverse as
+// column), single line only (flex-wrap ignored), flex-grow via the
+// `flex: <grow>` shorthand (like real CSS `flex: 1` == `1 1 0%`, a shorthand
+// with no basis token sizes from 0 and grows) or the `flex-grow` property
+// (content-sized basis), explicit child width in px or % of the container
+// content width, `gap` in px (with column-gap / row-gap fallbacks),
+// justify-content flex-start | center | flex-end | space-between, align-items
+// stretch (default) | flex-start | center | flex-end, and anonymous items for
+// runs of inline content.
+//
+// Known deviations/limits: no flex-shrink, no wrap; an element item's natural
+// (content) width is estimated from its inline text (fixed-width nested
+// blocks are underestimated); an item with both an explicit width and a grow
+// factor keeps its explicit width (no growth — layout_block draws the width
+// property); item cross size uses the border box; anonymous items record text
+// runs only (no rect key exists for them); <br> inside inline runs is ignored;
+// align-content/order and gap in em/% are not supported.
+
+struct FlexItem {
+    node: Option<usize>, // None => anonymous inline run
+    pieces: Vec<InlinePiece>,
+    explicit_w: Option<f32>,
+    basis0: bool, // `flex: <n>` shorthand without a basis token: size from 0
+    grow: f32,
+    natural_w: f32,
+    w: f32, // final main size
+    h: f32, // natural cross size
+    ml: f32,
+    mr: f32,
+}
+
+fn text_width_of(text: &str, size: f32, font: &mut Option<Font>) -> f32 {
+    match font {
+        Some(f) => f.text_width(text, size),
+        None => text.chars().count() as f32 * size * 0.52,
+    }
+}
+
+fn length_or_pct(v: &str, fs: f32, container_w: f32) -> Option<f32> {
+    let v = v.trim();
+    if v.ends_with('%') {
+        v.trim_end_matches('%').trim().parse::<f32>().ok().map(|p| container_w * p / 100.0)
+    } else {
+        px(v, fs)
+    }
+}
+
+fn flex_shorthand(doc: &Doc, rules: &[Rule], node: usize) -> Option<(f32, Option<String>)> {
+    // `flex: <grow> [<shrink>] [<basis>]` — returns (grow, basis token).
+    // Keyword-only values (none/auto) parse as no number and are ignored here.
+    let v = computed(doc, rules, node, "flex")?;
+    let tokens: Vec<&str> = v.trim().split_whitespace().collect();
+    let grow: f32 = tokens.first()?.trim().parse().ok()?;
+    Some((grow.max(0.0), tokens.get(2).map(|s| s.to_string())))
+}
+
+fn flex_gap(doc: &Doc, rules: &[Rule], id: usize, fs: f32, cross_prop: &str, second: bool) -> f32 {
+    // `gap: <row-gap> <column-gap>`: a row's main-axis gap is the column gap
+    // (second value), a column's is the row gap (first value). A single value
+    // applies to both; row-gap/column-gap properties are fallbacks.
+    let v = match computed(doc, rules, id, "gap").or_else(|| computed(doc, rules, id, cross_prop)) {
+        Some(v) => v,
+        None => return 0.0,
+    };
+    let tokens: Vec<&str> = v.trim().split_whitespace().collect();
+    let pick = if tokens.len() > 1 && second { tokens[1] } else { tokens[0] };
+    px(pick, fs).unwrap_or(0.0)
+}
+
+fn anon_words(pieces: &[InlinePiece]) -> Vec<(String, f32, (u8, u8, u8))> {
+    let mut words = Vec::new();
+    for p in pieces {
+        if p.break_line { continue; }
+        for w in p.text.split(' ') {
+            if !w.is_empty() { words.push((w.to_string(), p.size, p.color)); }
+        }
+    }
+    words
+}
+
+fn anon_width(pieces: &[InlinePiece], font: &mut Option<Font>) -> f32 {
+    let words = anon_words(pieces);
+    let mut w = 0.0f32;
+    for (i, (word, sz, _)) in words.iter().enumerate() {
+        if i > 0 { w += sz * 0.3; }
+        w += text_width_of(word, *sz, font);
+    }
+    w
+}
+
+fn anon_height(pieces: &[InlinePiece]) -> f32 {
+    pieces.iter().filter(|p| !p.break_line).map(|p| p.size).fold(0.0f32, f32::max) * 1.35
+}
+
+fn natural_elem_width(doc: &Doc, rules: &[Rule], node: usize, fs: f32, font: &mut Option<Font>) -> f32 {
+    // Estimate an element item's content width from its inline text; nested
+    // block boxes with fixed widths are underestimated (documented limit).
+    let cfs = font_size_of(doc, rules, node, fs);
+    let mut buf: Vec<InlinePiece> = Vec::new();
+    let mut scratch = Layout::default();
+    collect_inline(doc, rules, node, cfs, (0, 0, 0), &mut buf, &mut scratch, 0, 0, 0, font);
+    let mut w = anon_width(&buf, font);
+    w += spacing(doc, rules, node, "padding", "left", cfs) + spacing(doc, rules, node, "padding", "right", cfs);
+    w
+}
+
+fn collect_flex_items(doc: &Doc, rules: &[Rule], id: usize, fs: f32, color: (u8, u8, u8), lay: &mut Layout, font: &mut Option<Font>) -> Vec<FlexItem> {
+    let has_text = |p: &Vec<InlinePiece>| p.iter().any(|p| !p.break_line && !p.text.is_empty());
+    let mut items: Vec<FlexItem> = Vec::new();
+    let mut pending: Vec<InlinePiece> = Vec::new();
+    for child in doc.nodes[id].children.clone() {
+        let c = &doc.nodes[child];
+        if c.kind == Kind::Element {
+            if SKIP_TAGS.contains(&c.tag.as_str()) || computed(doc, rules, child, "display").as_deref() == Some("none") { continue; }
+            if has_text(&pending) {
+                items.push(FlexItem { node: None, pieces: std::mem::take(&mut pending), explicit_w: None, basis0: false, grow: 0.0, natural_w: 0.0, w: 0.0, h: 0.0, ml: 0.0, mr: 0.0 });
+            } else {
+                pending.clear();
+            }
+            items.push(FlexItem { node: Some(child), pieces: Vec::new(), explicit_w: None, basis0: false, grow: 0.0, natural_w: 0.0, w: 0.0, h: 0.0, ml: 0.0, mr: 0.0 });
+        } else {
+            collect_inline(doc, rules, child, fs, color, &mut pending, lay, 0, 0, 0, font);
+        }
+    }
+    if has_text(&pending) {
+        items.push(FlexItem { node: None, pieces: pending, explicit_w: None, basis0: false, grow: 0.0, natural_w: 0.0, w: 0.0, h: 0.0, ml: 0.0, mr: 0.0 });
+    }
+    items
+}
+
+fn layout_flex_row(doc: &Doc, rules: &[Rule], id: usize, cx: i32, cy: i32, content_w: i32, fs: f32, color: (u8, u8, u8), lay: &mut Layout, font: &mut Option<Font>) -> i32 {
+    let gap = flex_gap(doc, rules, id, fs, "column-gap", true);
+    let justify = computed(doc, rules, id, "justify-content").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let align = computed(doc, rules, id, "align-items").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let mut items = collect_flex_items(doc, rules, id, fs, color, lay, font);
+    if items.is_empty() { return cy; }
+
+    // base main sizes
+    for it in items.iter_mut() {
+        if let Some(node) = it.node {
+            let cfs = font_size_of(doc, rules, node, fs);
+            let width_prop = computed(doc, rules, node, "width").and_then(|v| length_or_pct(&v, cfs, content_w as f32));
+            let mut basis: Option<String> = None;
+            let mut from_shorthand = false;
+            if let Some((g, b)) = flex_shorthand(doc, rules, node) { it.grow = g; basis = b; from_shorthand = true; }
+            if !from_shorthand {
+                if let Some(v) = computed(doc, rules, node, "flex-grow") {
+                    if let Ok(g) = v.trim().parse::<f32>() { it.grow = g.max(0.0); }
+                }
+            }
+            it.explicit_w = width_prop.or_else(|| basis.as_deref().and_then(|b| {
+                if b.eq_ignore_ascii_case("auto") { None } else { length_or_pct(b, cfs, content_w as f32) }
+            }));
+            it.basis0 = from_shorthand && it.explicit_w.is_none() && basis.is_none();
+            it.ml = spacing(doc, rules, node, "margin", "left", cfs);
+            it.mr = spacing(doc, rules, node, "margin", "right", cfs);
+            if it.explicit_w.is_none() && !it.basis0 {
+                it.natural_w = natural_elem_width(doc, rules, node, fs, font);
+            }
+        } else {
+            it.natural_w = anon_width(&it.pieces, font);
+        }
+        it.w = if it.basis0 { 0.0 } else { it.explicit_w.unwrap_or(it.natural_w) };
+    }
+
+    // distribute free space to growers, then justify the leftover
+    let gap_total = gap * (items.len().saturating_sub(1)) as f32;
+    let sum_w: f32 = items.iter().map(|i| i.w + i.ml + i.mr).sum();
+    let mut free = content_w as f32 - sum_w - gap_total;
+    let total_grow: f32 = items.iter().filter(|i| i.grow > 0.0 && i.explicit_w.is_none()).map(|i| i.grow).sum();
+    if total_grow > 0.0 {
+        if free > 0.0 {
+            for it in items.iter_mut() {
+                if it.grow > 0.0 && it.explicit_w.is_none() { it.w += free * it.grow / total_grow; }
+            }
+        }
+        free = 0.0; // overflow when free < 0: no flex-shrink support yet
+    }
+    let leftover = free.max(0.0);
+
+    // cross sizes: measure each element item at its final main size
+    let mut scratch = Layout::default();
+    for it in items.iter_mut() {
+        if let Some(node) = it.node {
+            scratch.rects.clear();
+            let avail = (it.w + it.ml + it.mr).max(0.0) as i32;
+            layout_block(doc, rules, node, cx, cy, avail, fs, &mut scratch, font);
+            it.h = scratch.rects.get(&node).map(|r| r.3).unwrap_or(0) as f32;
+        } else {
+            it.h = anon_height(&it.pieces);
+        }
+    }
+    let row_h = items.iter().map(|i| i.h).fold(0.0f32, f32::max);
+
+    let stretch = !matches!(align.as_str(), "flex-start" | "start" | "center" | "flex-end" | "end");
+    let (mut xcur, between) = match justify.as_str() {
+        "center" => (cx + (leftover / 2.0) as i32, 0.0),
+        "flex-end" | "end" => (cx + leftover as i32, 0.0),
+        "space-between" if items.len() > 1 => (cx, leftover / (items.len() - 1) as f32),
+        _ => (cx, 0.0), // flex-start (default) and unknown values
+    };
+    let n = items.len();
+    for (idx, it) in items.iter_mut().enumerate() {
+        let y_off = match align.as_str() {
+            "center" => (row_h - it.h) / 2.0,
+            "flex-end" | "end" => row_h - it.h,
+            _ => 0.0, // stretch (default), flex-start, unknown
+        };
+        if let Some(node) = it.node {
+            let bg_start = lay.backgrounds.len();
+            let avail = (it.w + it.ml + it.mr).max(0.0) as i32;
+            layout_block(doc, rules, node, xcur, cy + y_off as i32, avail, fs, lay, font);
+            if stretch && row_h as i32 > 0 {
+                // stretch: item rect (and background) height = row height
+                if let Some(old) = lay.rects.get(&node).copied() {
+                    if old.3 < row_h as i32 {
+                        lay.rects.insert(node, (old.0, old.1, old.2, row_h as i32));
+                        for bg in lay.backgrounds[bg_start..].iter_mut() {
+                            if bg.0 == old { bg.0.3 = row_h as i32; break; }
+                        }
+                    }
+                }
+            }
+        } else if it.h > 0.0 {
+            let words = anon_words(&it.pieces);
+            let mut wx = xcur as f32;
+            for (wi, (word, sz, col)) in words.iter().enumerate() {
+                if wi > 0 { wx += sz * 0.3; }
+                let run_y = cy + y_off as i32 + ((it.h - sz * 1.2) as i32 / 2);
+                lay.runs.push(TextRun { x: wx as i32, y: run_y, text: word.clone(), size: *sz, color: *col });
+                wx += text_width_of(word, *sz, font);
+            }
+        }
+        xcur += (it.w + it.ml + it.mr) as i32;
+        if idx + 1 < n { xcur += (gap + between) as i32; }
+    }
+    cy + row_h as i32
+}
+
+fn layout_flex_column(doc: &Doc, rules: &[Rule], id: usize, cx: i32, cy: i32, content_w: i32, fs: f32, color: (u8, u8, u8), lay: &mut Layout, font: &mut Option<Font>) -> i32 {
+    let gap = flex_gap(doc, rules, id, fs, "row-gap", false);
+    let align = computed(doc, rules, id, "align-items").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let items = collect_flex_items(doc, rules, id, fs, color, lay, font);
+    let mut cur = cy;
+    for (idx, it) in items.iter().enumerate() {
+        if idx > 0 { cur += gap as i32; }
+        if let Some(node) = it.node {
+            let cfs = font_size_of(doc, rules, node, fs);
+            let wv = computed(doc, rules, node, "width").and_then(|v| length_or_pct(&v, cfs, content_w as f32));
+            let x = match (wv, align.as_str()) {
+                (Some(w), "center") => cx + ((content_w as f32 - w) / 2.0) as i32,
+                (Some(w), "flex-end") | (Some(w), "end") => cx + (content_w as f32 - w) as i32,
+                _ => cx, // stretch (default) / flex-start / no explicit width: fill from cx
+            };
+            cur += layout_block(doc, rules, node, x, cur, content_w, fs, lay, font);
+        } else {
+            let w = anon_width(&it.pieces, font);
+            let line_h = anon_height(&it.pieces);
+            let x_off = match align.as_str() {
+                "center" => ((content_w as f32 - w) / 2.0).max(0.0) as i32,
+                "flex-end" | "end" => (content_w as f32 - w).max(0.0) as i32,
+                _ => 0,
+            };
+            let words = anon_words(&it.pieces);
+            let mut wx = (cx + x_off) as f32;
+            for (wi, (word, sz, col)) in words.iter().enumerate() {
+                if wi > 0 { wx += sz * 0.3; }
+                let run_y = cur + ((line_h - sz * 1.2) as i32 / 2);
+                lay.runs.push(TextRun { x: wx as i32, y: run_y, text: word.clone(), size: *sz, color: *col });
+                wx += text_width_of(word, *sz, font);
+            }
+            cur += line_h as i32;
+        }
+    }
+    cur
 }
 
 // ---------- Paint + PNG ----------
@@ -895,5 +1191,43 @@ mod tests {
     fn color_parse() {
         assert_eq!(parse_color("#f00"), Some((255, 0, 0)));
         assert_eq!(parse_color("rgb(1, 2, 3)"), Some((1, 2, 3)));
+    }
+    #[test]
+    fn flex_row_grow_ratio() {
+        let doc = crate::dom::parse_html("<html><body><div id=\"c\"><div id=\"a\">a</div><div id=\"b\">b</div></div></body></html>");
+        let rules = parse_css("#c { display: flex; width: 400px; } #a { flex: 1; } #b { flex: 3; }", 1280);
+        let mut font: Option<Font> = None;
+        let lay = layout(&doc, &rules, 1280, &mut font);
+        let a = lay.rects[&doc.query_all("#a", doc.root)[0]];
+        let b = lay.rects[&doc.query_all("#b", doc.root)[0]];
+        assert!((a.2 - 100).abs() <= 1, "a rect {:?}", a);
+        assert!((b.2 - 300).abs() <= 1, "b rect {:?}", b);
+        assert!((a.2 as f32 / b.2 as f32 - 1.0 / 3.0).abs() < 0.02, "ratio {}", a.2 as f32 / b.2 as f32);
+    }
+    #[test]
+    fn flex_justify_center() {
+        let doc = crate::dom::parse_html("<html><body><div id=\"c\"><div id=\"k\">x</div></div></body></html>");
+        let rules = parse_css("#c { display: flex; width: 400px; justify-content: center; } #k { width: 100px; }", 1280);
+        let mut font: Option<Font> = None;
+        let lay = layout(&doc, &rules, 1280, &mut font);
+        let c = lay.rects[&doc.query_all("#c", doc.root)[0]];
+        let k = lay.rects[&doc.query_all("#k", doc.root)[0]];
+        let off = k.0 - c.0;
+        assert!((off - 150).abs() <= 1, "c {:?} k {:?} off {}", c, k, off);
+    }
+    #[test]
+    fn flex_align_center() {
+        let doc = crate::dom::parse_html("<html><body><div id=\"c\"><div id=\"t\">t</div><div id=\"s\">s</div></div></body></html>");
+        let rules = parse_css("#c { display: flex; width: 400px; align-items: center; } #t { padding: 20px 0; }", 1280);
+        let mut font: Option<Font> = None;
+        let lay = layout(&doc, &rules, 1280, &mut font);
+        let c = lay.rects[&doc.query_all("#c", doc.root)[0]];
+        let t = lay.rects[&doc.query_all("#t", doc.root)[0]];
+        let s = lay.rects[&doc.query_all("#s", doc.root)[0]];
+        // short item sits midway: its top offset == (row height - its height) / 2
+        let expect = (c.3 - s.3) as f32 / 2.0;
+        let got = (s.1 - c.1) as f32;
+        assert!((got - expect).abs() <= 2.0, "c {:?} t {:?} s {:?} got {} expect {}", c, t, s, got, expect);
+        assert_eq!(t.1, c.1, "tall item tops the row");
     }
 }
