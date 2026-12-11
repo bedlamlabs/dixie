@@ -128,6 +128,11 @@ pub struct Options {
     /// inflates before invoking user hooks). Used by main.rs to speculatively
     /// fetch <script src> subresources while the HTML is still downloading.
     pub chunk_hook: Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    /// HTTP method; empty means GET. Non-GET exists for auth token minting
+    /// (POST /api/auth/login) — page fetches stay GET.
+    pub method: String,
+    /// Request body (sent with Content-Length when non-empty).
+    pub body: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +150,7 @@ impl Response {
 
 pub fn fetch(url: &str, opts: &Options) -> Result<Response, String> {
     let mut current = url.to_string();
+    let mut hop_opts = opts.clone();
     for _hop in 0..=10 {
         let parsed = parse_url(&current)?;
         if !opts.allow_private && is_private_host(&parsed.host) {
@@ -153,10 +159,15 @@ pub fn fetch(url: &str, opts: &Options) -> Result<Response, String> {
         for pat in &opts.block_patterns {
             if glob_match(pat, &current) { return Err(format!("SSRF_BLOCKED: URL matches block pattern {pat}")); }
         }
-        let resp = fetch_once(&parsed, opts)?;
+        let resp = fetch_once(&parsed, &hop_opts)?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
-                current = resolve(&current, loc);
+                let next = resolve(&current, loc);
+                // Credentials never follow a cross-host redirect.
+                if let Ok(np) = parse_url(&next) {
+                    if np.host != parsed.host { strip_credentials(&mut hop_opts.headers); }
+                }
+                current = next;
                 continue;
             }
         }
@@ -209,15 +220,28 @@ fn fetch_once(u: &Url, opts: &Options) -> Result<Response, String> {
 fn build_request(u: &Url, opts: &Options) -> Vec<u8> {
     // No "Connection: close": HTTP/1.1 is keep-alive by default so the
     // connection can go back to the pool after a framed response.
+    let method = if opts.method.is_empty() { "GET" } else { &opts.method };
     let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nAccept-Encoding: gzip\r\n",
+        method,
         u.path_query,
         hostport(u),
         if opts.user_agent.is_empty() { "Dixie/1.0 (Rust; agent browser)" } else { &opts.user_agent }
     );
     for (k, v) in &opts.headers { req.push_str(&format!("{k}: {v}\r\n")); }
+    if !opts.body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", opts.body.len()));
+    }
     req.push_str("\r\n");
-    req.into_bytes()
+    let mut bytes = req.into_bytes();
+    bytes.extend_from_slice(&opts.body);
+    bytes
+}
+
+/// Drop credential headers (used when a redirect crosses hosts, so a
+/// bearer/cookie scoped to the origin host never leaks to a third party).
+fn strip_credentials(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie"));
 }
 
 // ---------------------------------------------------------------------------
@@ -909,6 +933,18 @@ mod tests {
 
     fn headers(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_lowercase(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn strip_credentials_removes_auth_and_cookie() {
+        let mut h = vec![
+            ("Authorization".to_string(), "Bearer x".to_string()),
+            ("authorization".to_string(), "Bearer y".to_string()),
+            ("Cookie".to_string(), "a=b".to_string()),
+            ("Accept".to_string(), "*/*".to_string()),
+        ];
+        strip_credentials(&mut h);
+        assert_eq!(h, vec![("Accept".to_string(), "*/*".to_string())]);
     }
 
     #[test]

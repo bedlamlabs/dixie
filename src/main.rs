@@ -18,6 +18,8 @@ struct Opts {
     selector: String,
     rest: Vec<String>,
     token: String,
+    auth_path: String,
+    auth: Vec<AuthEntry>,
     timeout_ms: u64,
     no_js: bool,
     allow_private: bool,
@@ -32,7 +34,7 @@ struct Opts {
 fn parse_args(argv: &[String]) -> Opts {
     let mut o = Opts {
         command: "render".into(), format: "json".into(), url: String::new(), selector: String::new(),
-        rest: vec![], token: String::new(), timeout_ms: 5000, no_js: false, allow_private: false,
+        rest: vec![], token: String::new(), auth_path: String::new(), auth: vec![], timeout_ms: 5000, no_js: false, allow_private: false,
         user_agent: String::new(), text_filter: String::new(), out: String::new(),
         viewport_w: 1280, viewport_h: 0, samples: 5,
     };
@@ -62,6 +64,7 @@ fn parse_args(argv: &[String]) -> Opts {
         match a.as_str() {
             "--format" => o.format = next_val(&mut o.clone(), &mut i),
             "--token" => o.token = next_val(&mut o.clone(), &mut i),
+            "--auth-config" => o.auth_path = next_val(&mut o.clone(), &mut i),
             "--timeout" => { let v = next_val(&mut o.clone(), &mut i); o.timeout_ms = v.parse().unwrap_or(5000); }
             "--text" => o.text_filter = next_val(&mut o.clone(), &mut i),
             "--out" => o.out = next_val(&mut o.clone(), &mut i),
@@ -85,6 +88,7 @@ fn parse_args(argv: &[String]) -> Opts {
                 else if let Some(v) = a.strip_prefix("--text=") { o.text_filter = v.into(); }
                 else if let Some(v) = a.strip_prefix("--timeout=") { o.timeout_ms = v.parse().unwrap_or(5000); }
                 else if let Some(v) = a.strip_prefix("--token=") { o.token = v.into(); }
+                else if let Some(v) = a.strip_prefix("--auth-config=") { o.auth_path = v.into(); }
                 else if a.starts_with("--") { o.rest.push(a.clone()); }
                 else if o.url.is_empty() && (a.starts_with("http") || a.starts_with("data:") || a.starts_with("file://") || a == "-" || std::path::Path::new(a).exists()) { o.url = a.clone(); }
                 else if o.selector.is_empty() { o.selector = a.clone(); }
@@ -94,7 +98,241 @@ fn parse_args(argv: &[String]) -> Opts {
         i += 1;
     }
     let _ = &mut o.clone();
+    // Per-host auth config (default ~/.config/dixie/auth.conf when present).
+    let auth_path = if o.auth_path.is_empty() {
+        std::env::var_os("HOME").map(|h| format!("{}/.config/dixie/auth.conf", h.to_string_lossy())).unwrap_or_default()
+    } else { o.auth_path.clone() };
+    if let Ok(text) = std::fs::read_to_string(&auth_path) {
+        o.auth = parse_auth_conf(&text);
+    }
     o
+}
+
+/// One per-host credential entry from auth.conf. Two modes:
+/// - bearer: static long-lived token (e.g. jobsift 30-day session token)
+/// - login: mint a fresh token at startup via POST {email,password}
+///   (e.g. thriveos 1h JWT; result cached on disk until JWT exp)
+/// Tokens are only ever sent to hosts matching `host` (exact or subdomain)
+/// and are stripped on cross-host redirects in net::fetch.
+#[derive(Clone, Debug, Default)]
+struct AuthEntry {
+    host: String,
+    bearer: String,
+    login_url: String,
+    login_email: String,
+    password: String,
+    password_env: String,
+    password_file: String,
+}
+
+/// auth.conf line format (whitespace-split, # comments):
+///   host <host> bearer <token>
+///   host <host> login <url> <email> <env:VAR|file:/path|literal:<pw>|<pw>>
+fn parse_auth_conf(text: &str) -> Vec<AuthEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 || f[0] != "host" { continue; }
+        let mut e = AuthEntry { host: f[1].to_string(), ..Default::default() };
+        match f[2] {
+            "bearer" => e.bearer = f[3].to_string(),
+            "login" if f.len() >= 6 => {
+                e.login_url = f[3].to_string();
+                e.login_email = f[4].to_string();
+                let spec = f[5];
+                if let Some(v) = spec.strip_prefix("env:") { e.password_env = v.to_string(); }
+                else if let Some(v) = spec.strip_prefix("file:") { e.password_file = v.to_string(); }
+                else if let Some(v) = spec.strip_prefix("literal:") { e.password = v.to_string(); }
+                else { e.password = spec.to_string(); }
+            }
+            _ => continue,
+        }
+        out.push(e);
+    }
+    out
+}
+
+fn auth_host_matches(pattern: &str, host: &str) -> bool {
+    host == pattern || host.ends_with(&format!(".{pattern}"))
+}
+
+/// Authorization headers for a request URL from resolved (pattern, token)
+/// pairs: first matching host pattern wins; empty when nothing matches.
+fn auth_headers_for(url: &str, resolved: &[(String, String)]) -> Vec<(String, String)> {
+    let Ok(u) = net::parse_url(url) else { return vec![] };
+    for (pat, tok) in resolved {
+        if auth_host_matches(pat, &u.host) {
+            return vec![("Authorization".into(), format!("Bearer {tok}"))];
+        }
+    }
+    vec![]
+}
+
+fn resolve_password(e: &AuthEntry) -> Option<String> {
+    if !e.password.is_empty() { return Some(e.password.clone()); }
+    if !e.password_env.is_empty() {
+        return std::env::var(&e.password_env).ok().filter(|s| !s.is_empty());
+    }
+    if !e.password_file.is_empty() {
+        let text = std::fs::read_to_string(&e.password_file).ok()?;
+        let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        // Pair files ("email\npassword", andy-sim style): password is the
+        // non-email line. Bare single-line files are the password itself.
+        if lines.len() >= 2 {
+            if let Some(pw) = lines.iter().find(|l| !l.contains('@')) { return Some(pw.to_string()); }
+        }
+        return lines.first().map(|s| s.to_string());
+    }
+    None
+}
+
+/// Minimal JSON field extraction for login responses ("token": "...").
+/// Handles simple escapes; sufficient for tokens/emails (no control chars).
+fn json_string_field(body: &[u8], field: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let needle = format!("\"{field}\"");
+    let start = text.find(&needle)?;
+    let rest = &text[start + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() { Some(n) => out.push(n), None => break },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+fn json_number_field(body: &[u8], field: &str) -> Option<u64> {
+    let text = String::from_utf8_lossy(body);
+    let needle = format!("\"{field}\"");
+    let start = text.find(&needle)?;
+    let rest = &text[start + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits = 0;
+    for &c in s.as_bytes() {
+        if c == b'=' { break; }
+        acc = (acc << 6) | val(c)?;
+        nbits += 6;
+        if nbits >= 8 { nbits -= 8; out.push((acc >> nbits) as u8); }
+    }
+    Some(out)
+}
+
+fn jwt_exp(token: &str) -> Option<u64> {
+    let mut parts = token.split('.');
+    let _hdr = parts.next()?;
+    let payload = parts.next()?;
+    let bytes = b64url_decode(payload)?;
+    json_number_field(&bytes, "exp")
+}
+
+fn token_cache_path() -> String {
+    std::env::var_os("HOME").map(|h| format!("{}/.config/dixie/token-cache.txt", h.to_string_lossy())).unwrap_or_default()
+}
+
+fn cached_token(host: &str) -> Option<String> {
+    let text = std::fs::read_to_string(token_cache_path()).ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() == 3 && f[0] == host {
+            if let Ok(exp) = f[1].parse::<u64>() {
+                if exp > now + 60 { return Some(f[2].to_string()); }
+            }
+        }
+    }
+    None
+}
+
+fn store_cached_token(host: &str, token: &str, exp: u64) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = token_cache_path();
+    if path.is_empty() { return; }
+    if let Some(parent) = std::path::Path::new(&path).parent() { let _ = std::fs::create_dir_all(parent); }
+    let mut lines: Vec<String> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines() {
+            if !line.starts_with(host) || !line.as_bytes().get(host.len()).map(|b| *b == b'\t').unwrap_or(false) {
+                lines.push(line.to_string());
+            }
+        }
+    }
+    lines.push(format!("{host}\t{exp}\t{token}"));
+    let body = lines.join("\n") + "\n";
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path) {
+        let _ = f.write_all(body.as_bytes());
+    }
+}
+
+/// Mint (or reuse cached) a login token for one auth entry.
+fn mint_token(e: &AuthEntry, o: &Opts) -> Option<String> {
+    if let Some(t) = cached_token(&e.host) { return Some(t); }
+    let pw = resolve_password(e)?;
+    let body = format!("{{\"email\":{},\"password\":{}}}", jstr(&e.login_email), jstr(&pw));
+    let opts = net::Options {
+        method: "POST".into(), body: body.into_bytes(), timeout_ms: o.timeout_ms,
+        allow_private: o.allow_private, user_agent: o.user_agent.clone(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        block_patterns: vec![], chunk_hook: None,
+    };
+    let resp = net::fetch(&e.login_url, &opts).ok()?;
+    if !(200..300).contains(&resp.status) {
+        eprintln!("[auth] login for {} failed: HTTP {}", e.host, resp.status);
+        return None;
+    }
+    let tok = json_string_field(&resp.body, "token")?;
+    if let Some(exp) = jwt_exp(&tok) { store_cached_token(&e.host, &tok, exp); }
+    Some(tok)
+}
+
+/// Resolve usable (host-pattern, token) pairs for a top-level URL:
+/// config entries matching its host (bearer used as-is, login minted),
+/// falling back to the legacy --token for the top-level host.
+fn resolve_auth(o: &Opts, input_url: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if !input_url.starts_with("http://") && !input_url.starts_with("https://") { return out; }
+    let Ok(u) = net::parse_url(input_url) else { return out };
+    for e in &o.auth {
+        if !auth_host_matches(&e.host, &u.host) { continue; }
+        if !e.bearer.is_empty() {
+            out.push((e.host.clone(), e.bearer.clone()));
+        } else if !e.login_url.is_empty() {
+            if let Some(t) = mint_token(e, o) { out.push((e.host.clone(), t)); }
+        }
+    }
+    if out.is_empty() && !o.token.is_empty() {
+        out.push((u.host.clone(), o.token.clone()));
+    }
+    if !out.is_empty() && std::env::var_os("DIXIE_TIMING").is_some() {
+        eprintln!("[timing] auth resolved for {} ({} hosts)", u.host, out.len());
+    }
+    out
 }
 
 fn json_escape(s: &str) -> String {
@@ -128,6 +366,7 @@ struct Loaded {
     scripts_failed: usize,
     render_ms: u64,
     parse_ms: u64,
+    auth: Vec<(String, String)>,
 }
 
 fn decode_data_url(s: &str) -> Result<String, String> {
@@ -249,13 +488,13 @@ fn module_specifiers(code: &str) -> Vec<String> {
 /// (url, code) pairs for js::prime_module_cache. Primed under both the
 /// requested URL and the post-redirect final URL when they differ.
 /// Failures are silent — the loader surfaces a clean error at eval.
-fn prefetch_modules(entries: &[(String, String)], o: &Opts, net_log: &mut Vec<NetEntry>) -> Vec<(String, String)> {
+fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, String)], net_log: &mut Vec<NetEntry>) -> Vec<(String, String)> {
     use std::collections::HashSet;
     let mut primed: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut level: Vec<(String, String)> = Vec::new(); // (referrer url, code)
     for (url, code) in entries { level.push((url.clone(), code.clone())); }
-    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
+    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
     for _depth in 0..3 {
         let mut urls: Vec<String> = Vec::new();
         for (referrer, code) in &level {
@@ -267,7 +506,9 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, net_log: &mut Vec<Ne
         if urls.is_empty() { break; }
         let fetched = parallel_map(&urls, |u| {
             let t = Instant::now();
-            let r = net::fetch(u, &sopts);
+            let mut o2 = sopts.clone();
+            o2.headers = auth_headers_for(u, auth);
+            let r = net::fetch(u, &o2);
             (r, t.elapsed().as_millis() as u64)
         });
         let mut next_level: Vec<(String, String)> = Vec::new();
@@ -305,13 +546,14 @@ struct SpecState {
     handles: Vec<std::thread::JoinHandle<(String, Result<net::Response, String>, u64)>>,
     base: String,
     sopts: net::Options,
+    auth: Vec<(String, String)>,
 }
 
 const SPEC_MAX_SCRIPTS: usize = 16;
 
 impl SpecState {
-    fn new(base: String, sopts: net::Options) -> Self {
-        Self { pending: Vec::new(), seen: std::collections::HashSet::new(), handles: Vec::new(), base, sopts }
+    fn new(base: String, sopts: net::Options, auth: Vec<(String, String)>) -> Self {
+        Self { pending: Vec::new(), seen: std::collections::HashSet::new(), handles: Vec::new(), base, sopts, auth }
     }
 
     fn feed(&mut self, bytes: &[u8]) {
@@ -363,7 +605,8 @@ impl SpecState {
         if src.trim().to_lowercase().starts_with("data:") { return; }
         let url = net::resolve(&self.base, &src);
         if !self.seen.insert(url.clone()) || self.handles.len() >= SPEC_MAX_SCRIPTS { return; }
-        let sopts = self.sopts.clone();
+        let mut sopts = self.sopts.clone();
+        sopts.headers = auth_headers_for(&url, &self.auth);
         let handle = std::thread::spawn(move || {
             let t = Instant::now();
             let r = net::fetch(&url, &sopts);
@@ -437,6 +680,9 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
     // Streaming speculation state (http(s) inputs with JS enabled only):
     // populated by the chunk hook during the HTML fetch below.
     let mut spec_scanner: Option<std::sync::Arc<std::sync::Mutex<SpecState>>> = None;
+    // Per-host credentials resolved for this top-level URL (auth.conf /
+    // --token); minted login tokens may hit the network here.
+    let resolved_auth = resolve_auth(o, input);
     let (html, final_url) = if input.starts_with("data:") {
         let h = decode_data_url(input)?;
         (h, input.to_string())
@@ -448,12 +694,11 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         let h = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
         (h, input.to_string())
     } else if input.starts_with("http://") || input.starts_with("https://") {
-        let mut headers = Vec::new();
-        if !o.token.is_empty() { headers.push(("Authorization".into(), format!("Bearer {}", o.token))); }
-        let mut nopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers, block_patterns: vec![], chunk_hook: None };
+        let headers = auth_headers_for(input, &resolved_auth);
+        let mut nopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers, block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
         if !o.no_js {
-            let sopts_spec = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
-            let sc = std::sync::Arc::new(std::sync::Mutex::new(SpecState::new(input.to_string(), sopts_spec)));
+            let sopts_spec = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
+            let sc = std::sync::Arc::new(std::sync::Mutex::new(SpecState::new(input.to_string(), sopts_spec, resolved_auth.clone())));
             let hook = {
                 let sc = sc.clone();
                 std::sync::Arc::new(move |b: &[u8]| {
@@ -503,7 +748,7 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
                 if !code.trim().is_empty() { jobs.push(ScriptJob::Inline { code, module: is_module }); }
             }
         }
-        let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
+        let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
         let external: Vec<usize> = jobs.iter().enumerate().filter_map(|(i, j)| matches!(j, ScriptJob::External { .. }).then_some(i)).collect();
         // Join streaming-speculation fetches (started during HTML download).
         let mut spec_results: std::collections::HashMap<String, (Result<net::Response, String>, u64)> = std::collections::HashMap::new();
@@ -525,7 +770,9 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
                 Some((r, ms)) => (r.clone(), *ms),
                 None => {
                     let t = Instant::now();
-                    (net::fetch(url, &sopts), t.elapsed().as_millis() as u64)
+                    let mut o2 = sopts.clone();
+                    o2.headers = auth_headers_for(url, &resolved_auth);
+                    (net::fetch(url, &o2), t.elapsed().as_millis() as u64)
                 }
             };
             (i, result, ms)
@@ -566,12 +813,12 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
             .collect();
         if !module_entries.is_empty() {
             let t_pre = Instant::now();
-            let prefetched = prefetch_modules(&module_entries, o, &mut net_log);
+            let prefetched = prefetch_modules(&module_entries, o, &resolved_auth, &mut net_log);
             if phase_timing { eprintln!("[timing] module_prefetch={}ms ({} entries, {} modules)", t_pre.elapsed().as_millis(), module_entries.len(), prefetched.len()); }
             if !prefetched.is_empty() { js::prime_module_cache(prefetched); }
         }
         if !scripts.is_empty() || !actions.is_empty() {
-            let jopts = js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions };
+            let jopts = js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions, auth: resolved_auth.clone() };
             let t_exec = Instant::now();
             let outcome = js::execute(&mut doc, &scripts, &final_url, &jopts);
             if phase_timing { eprintln!("[timing] js_execute={}ms ({} scripts)", t_exec.elapsed().as_millis(), scripts.len()); }
@@ -586,10 +833,11 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         doc, final_url: final_url.clone(), html_source: html, net_log, errors, console,
         scripts_executed: executed, scripts_failed: failed,
         render_ms: t_all.elapsed().as_millis() as u64, parse_ms,
+        auth: resolved_auth.clone(),
     })
 }
 
-fn collect_css(doc: &Doc, base_url: &str, o: &Opts, net_log: &mut Vec<NetEntry>) -> Vec<render::Rule> {
+fn collect_css(doc: &Doc, base_url: &str, o: &Opts, auth: &[(String, String)], net_log: &mut Vec<NetEntry>) -> Vec<render::Rule> {
     let mut css_text = String::new();
     for sid in doc.query_all("style", doc.root) {
         css_text.push_str(&doc.raw_text(sid));
@@ -598,10 +846,12 @@ fn collect_css(doc: &Doc, base_url: &str, o: &Opts, net_log: &mut Vec<NetEntry>)
     let sheets: Vec<(String, String)> = doc.query_all("link[rel=\"stylesheet\"]", doc.root).iter()
         .filter_map(|&lid| doc.nodes[lid].attr("href").map(|href| (href.to_string(), net::resolve(base_url, href))))
         .collect();
-    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None };
+    let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
     let fetched = parallel_map(&sheets, |(_, full)| {
         let t = Instant::now();
-        let result = net::fetch(full, &sopts);
+        let mut o2 = sopts.clone();
+        o2.headers = auth_headers_for(full, auth);
+        let result = net::fetch(full, &o2);
         (result, t.elapsed().as_millis() as u64)
     });
     // Stylesheet text and net-log entries keep document order.
@@ -945,7 +1195,7 @@ fn run_page_command(o: &Opts) -> i32 {
     match o.command.as_str() {
         "screenshot" => {
             let mut net_log = loaded.net_log.clone();
-            let rules = collect_css(&loaded.doc, &loaded.final_url, o, &mut net_log);
+            let rules = collect_css(&loaded.doc, &loaded.final_url, o, &loaded.auth, &mut net_log);
             let mut font = render::Font::load_default();
             let (fb, w, h, _lay) = render::paint(&loaded.doc, &rules, o.viewport_w, o.viewport_h, &mut font);
             let png = render::encode_png(&fb, w, h);
@@ -1054,7 +1304,7 @@ fn run_page_command(o: &Opts) -> i32 {
         }
         "css-audit" => {
             let mut nl = loaded.net_log.clone();
-            let rules = collect_css(&loaded.doc, &loaded.final_url, o, &mut nl);
+            let rules = collect_css(&loaded.doc, &loaded.final_url, o, &loaded.auth, &mut nl);
             let mut unused = 0usize;
             for r in &rules {
                 for chain in &r.selectors {
@@ -1234,7 +1484,7 @@ fn run_script_file(o: &Opts) -> i32 {
     let url = if !o.rest.is_empty() { o.rest[0].clone() } else { "data:text/html,<html><head><title>run</title></head><body></body></html>".to_string() };
     match load_page(&url, o, vec![]) {
         Ok(mut loaded) => {
-            let outcome = js::execute(&mut loaded.doc, &[(code, file)], &loaded.final_url, &js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions: vec![] });
+            let outcome = js::execute(&mut loaded.doc, &[(code, file)], &loaded.final_url, &js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions: vec![], auth: loaded.auth.clone() });
             for line in &outcome.console { println!("{line}"); }
             if outcome.failed > 0 || !outcome.errors.is_empty() {
                 for e in &outcome.errors { eprintln!("error: {e}"); }
@@ -1327,7 +1577,34 @@ mod tests {
     use super::*;
 
     fn spec_state() -> SpecState {
-        SpecState::new("http://127.0.0.1:9/dir/page".into(), net::Options { allow_private: true, timeout_ms: 500, ..Default::default() })
+        SpecState::new("http://127.0.0.1:9/dir/page".into(), net::Options { allow_private: true, timeout_ms: 500, ..Default::default() }, vec![])
+    }
+
+    #[test]
+    fn auth_conf_parsing_and_host_match() {
+        let text = "# comment\nhost jobsift.app bearer tok123\nhost thriveos.pro login https://thriveos.pro/api/auth/login playwright@bedl.am env:DIXIE_THRIVEOS_PASSWORD\nhost api.example.com login https://api.example.com/login a@bedl.am file:/tmp/pw\n";
+        let entries = parse_auth_conf(text);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].bearer, "tok123");
+        assert_eq!(entries[1].password_env, "DIXIE_THRIVEOS_PASSWORD");
+        assert_eq!(entries[2].password_file, "/tmp/pw");
+        assert!(auth_host_matches("jobsift.app", "jobsift.app"));
+        assert!(auth_host_matches("jobsift.app", "api.jobsift.app"));
+        assert!(!auth_host_matches("jobsift.app", "eviljobsift.app"));
+        assert!(!auth_host_matches("jobsift.app", "jobsift.app.evil.com"));
+        let resolved = vec![("jobsift.app".to_string(), "tok123".to_string())];
+        assert_eq!(auth_headers_for("https://api.jobsift.app/api/auth/me", &resolved).len(), 1);
+        assert!(auth_headers_for("https://cdn.example.com/x.js", &resolved).is_empty());
+    }
+
+    #[test]
+    fn token_extraction_and_jwt_exp() {
+        assert_eq!(json_string_field(br#"{"token":"abc-123_XYZ","user":{"email":"a@bedl.am"}}"#, "token").as_deref(), Some("abc-123_XYZ"));
+        assert_eq!(json_string_field(br#"{"user":{"email":"a@bedl.am"}}"#, "token"), None);
+        // JWT with exp=1893456000 (2030-01-01) crafted via b64url segments.
+        let tok = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE4OTM0NTYwMDB9.signature";
+        assert_eq!(jwt_exp(tok), Some(1893456000));
+        assert_eq!(jwt_exp("not-a-jwt"), None);
     }
 
     #[test]

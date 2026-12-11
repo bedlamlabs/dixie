@@ -169,7 +169,8 @@ unsafe fn execute_injected_script(ctx: *mut JSContext, id: usize) {
             (st.base_url.clone(), st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)
         });
         let full = net::resolve(&base, src.as_deref().unwrap_or(""));
-        let opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+        let mut opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+        opts.headers = scoped_auth_headers(&full, &auth_from_state());
         match net::fetch(&full, &opts) {
             Ok(resp) => resp.text_lossy(),
             Err(e) => {
@@ -378,7 +379,8 @@ unsafe extern "C" fn module_loader(ctx: *mut JSContext, module_name: *const c_ch
                 let b = s.borrow();
                 b.as_ref().map(|st| (st.allow_private, st.deadline.saturating_duration_since(Instant::now()).as_millis() as u64)).unwrap_or((false, 0))
             }).unwrap_or((false, 0));
-            let opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+            let mut opts = net::Options { timeout_ms: remaining_ms.clamp(1, 15_000), allow_private, ..Default::default() };
+            opts.headers = scoped_auth_headers(&name, &auth_from_state());
             let resp = match net::fetch(&name, &opts) {
                 Ok(r) => r,
                 Err(e) => {
@@ -451,6 +453,7 @@ pub struct PageState {
     listeners: HashMap<usize, Vec<JSValue>>,
     timers: Vec<(JSValue, Vec<JSValue>)>,
     store: HashMap<String, String>,
+    auth: Vec<(String, String)>,
     nav: Option<String>,
     deadline: Instant,
     allow_private: bool,
@@ -1081,7 +1084,8 @@ unsafe extern "C" fn fetch_sync(ctx: *mut JSContext, _this: JSValue, argc: c_int
     let raw_url = to_string(ctx, *argv);
     let (base, allow_private) = with_state(|st| (st.base_url.clone(), st.allow_private));
     let url = net::resolve(&base, &raw_url);
-    let opts = net::Options { timeout_ms: 10_000, allow_private, ..Default::default() };
+    let mut opts = net::Options { timeout_ms: 10_000, allow_private, ..Default::default() };
+    opts.headers = scoped_auth_headers(&url, &auth_from_state());
     match net::fetch(&url, &opts) {
         Ok(resp) => {
             let body = resp.text_lossy();
@@ -1162,6 +1166,26 @@ pub struct RunOpts {
     pub timeout_ms: u64,
     pub allow_private: bool,
     pub actions: Vec<Action>,
+    /// Per-host bearer credentials (host-pattern, token) resolved by
+    /// main.rs from auth.conf. Sent only on same-host-pattern requests;
+    /// also seeded into localStorage under each app's known token key.
+    pub auth: Vec<(String, String)>,
+}
+
+/// Authorization headers for a JS-initiated request URL: first auth entry
+/// whose host pattern (exact or parent domain) matches the URL host.
+fn scoped_auth_headers(url: &str, auth: &[(String, String)]) -> Vec<(String, String)> {
+    let Ok(u) = net::parse_url(url) else { return vec![] };
+    for (pat, tok) in auth {
+        if u.host == *pat || u.host.ends_with(&format!(".{pat}")) {
+            return vec![("Authorization".into(), format!("Bearer {tok}"))];
+        }
+    }
+    vec![]
+}
+
+fn auth_from_state() -> Vec<(String, String)> {
+    STATE.try_with(|s| s.borrow().as_ref().map(|st| st.auth.clone()).unwrap_or_default()).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -1201,6 +1225,21 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         // scripts already in the document belong to main.rs's collection step;
         // the injection sweep must only ever run scripts JS creates afterwards
         let pre_scripts: HashSet<usize> = doc.query_all("script", doc.root).into_iter().collect();
+        // Seed app token keys in localStorage so SPA boot guards that read
+        // storage (instead of relying on the Authorization header) see the
+        // session. Keys are the apps' documented storage names.
+        let mut seed_store: HashMap<String, String> = HashMap::new();
+        if let Ok(base) = net::parse_url(base_url) {
+            for (pat, tok) in &opts.auth {
+                if base.host == *pat || base.host.ends_with(&format!(".{pat}")) {
+                    match pat.as_str() {
+                        "jobsift.app" => { seed_store.insert("jobsift_token".into(), tok.clone()); }
+                        "thriveos.pro" => { seed_store.insert("thriveos_client_token".into(), tok.clone()); }
+                        _ => {}
+                    }
+                }
+            }
+        }
         STATE.with(|s| {
             *s.borrow_mut() = Some(Box::new(PageState {
                 doc: doc as *mut Doc,
@@ -1209,7 +1248,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 errors: vec![],
                 listeners: HashMap::new(),
                 timers: vec![],
-                store: HashMap::new(),
+                store: seed_store,
+                auth: opts.auth.clone(),
                 nav: None,
                 deadline,
                 allow_private: opts.allow_private,
@@ -1440,7 +1480,7 @@ mod tests {
             ("const el = document.getElementById('t'); el.textContent = 'mod ok'; export const a = 1;".to_string(),
              "module:https://example.com/m.js".to_string()),
         ];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.executed, 1);
         assert_eq!(out.failed, 0);
         assert!(doc.text_content(doc.root).contains("mod ok"), "module should run and mutate the DOM");
@@ -1454,7 +1494,7 @@ mod tests {
         let scripts = vec![
             ("import R from \"react\";".to_string(), "module:https://example.com/m.js".to_string()),
         ];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.executed, 0);
         assert_eq!(out.failed, 1);
         assert!(out.errors.iter().any(|e| e.contains("react")), "errors: {:?}", out.errors);
@@ -1469,7 +1509,7 @@ mod tests {
         let scripts = vec![
             ("import { x } from \"./n.js\"; console.log(x);".to_string(), "module:https://127.0.0.1:9/m.js".to_string()),
         ];
-        let out = execute(&mut doc, &scripts, "https://127.0.0.1:9/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://127.0.0.1:9/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.executed, 0);
         assert_eq!(out.failed, 1);
         assert!(out.errors.iter().any(|e| e.contains("could not load module")), "errors: {:?}", out.errors);
@@ -1481,7 +1521,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><body><div id=\"t\">x</div></body></html>");
         let code = "var s=document.createElement('script'); s.textContent=\"document.getElementById('t').textContent='injected ok';\"; document.body.appendChild(s);";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.failed, 0);
         assert_eq!(out.executed, 2, "main script + injected script");
         assert!(doc.text_content(doc.root).contains("injected ok"), "injected script should mutate the DOM");
@@ -1493,7 +1533,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body></body></html>");
         let code = "var d=document.createElement('div'); document.body.appendChild(d); d.innerHTML=\"<script>document.title='inj ok';</script>\";";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.failed, 0);
         assert_eq!(out.executed, 2, "main script + injected script");
         assert_eq!(doc.title(), "inj ok");
@@ -1506,7 +1546,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><body></body></html>");
         let code = "var s=document.createElement('script'); s.src='https://127.0.0.1:9/x.js'; document.body.appendChild(s);";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.executed, 1, "only the main script");
         assert_eq!(out.failed, 1, "injected fetch failure counted");
         assert!(out.errors.iter().any(|e| e.contains("injected script fetch") && e.contains("SSRF_BLOCKED")), "errors: {:?}", out.errors);
@@ -1518,7 +1558,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><body></body></html>");
         let code = "var s=document.createElement('script'); s.setAttribute('type','application/ld+json'); s.textContent='throw new Error(\"ldjson ran\")'; document.body.appendChild(s);";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.executed, 1, "main script only");
         assert_eq!(out.failed, 0);
         assert!(out.errors.iter().all(|e| !e.contains("ldjson ran")), "errors: {:?}", out.errors);
@@ -1531,7 +1571,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><body></body></html>");
         let code = "globalThis.C = \"var s=document.createElement('script'); s.textContent=globalThis.C; document.body.appendChild(s);\"; var s=document.createElement('script'); s.textContent=globalThis.C; document.body.appendChild(s);";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert!(out.errors.iter().any(|e| e.contains("exceeded 20 rounds")), "errors: {:?}", out.errors);
     }
 
@@ -1540,7 +1580,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body><div id=\"l\">x</div></body></html>");
         let code = "document.addEventListener('click', function(){ document.title='bubbled'; }); document.getElementById('l').click();";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.failed, 0, "errors: {:?}", out.errors);
         assert_eq!(doc.title(), "bubbled");
     }
@@ -1550,7 +1590,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body><div id=\"l\">x</div></body></html>");
         let code = "var el=document.getElementById('l'); el.addEventListener('click', function(e){ e.stopPropagation(); document.title='elem ran'; }); document.addEventListener('click', function(){ document.title='doc ran'; }); el.click();";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(out.failed, 0, "errors: {:?}", out.errors);
         assert_eq!(doc.title(), "elem ran");
     }
@@ -1560,7 +1600,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body></body></html>");
         let code = "document.addEventListener('scroll', function(){ document.title='doc scrolled'; }); window.addEventListener('scroll', function(){ document.body.setAttribute('data-scrolled','1'); });";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![Action::Scroll] });
+        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![Action::Scroll], auth: vec![] });
         assert_eq!(doc.title(), "doc scrolled");
         let body = doc.find_first("body").expect("body");
         assert_eq!(doc.nodes[body].attr("data-scrolled"), Some("1"));
@@ -1571,7 +1611,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body></body></html>");
         let code = "window.addEventListener('keydown', function(e){ if(e.key==='Enter'){ document.title='enter hit'; } });";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![Action::KeyDown("Enter".to_string())] });
+        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![Action::KeyDown("Enter".to_string())], auth: vec![] });
         assert_eq!(doc.title(), "enter hit");
     }
 
@@ -1580,7 +1620,7 @@ mod tests {
         let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body><div id=\"l\">x</div></body></html>");
         let code = "function h(){ document.title='fired'; } document.addEventListener('click', h); document.removeEventListener('click', h); document.getElementById('l').click();";
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
-        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![] });
+        let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(doc.title(), "base");
     }
 }
