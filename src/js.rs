@@ -1176,9 +1176,11 @@ pub struct RunOpts {
 }
 
 /// Authorization headers for a JS-initiated request URL: first auth entry
-/// whose host pattern (exact or parent domain) matches the URL host.
+/// whose trusted origin matches — HTTPS scheme, default port 443, and
+/// host exact-or-subdomain of the pattern (dx1 re-review finding 3).
 fn scoped_auth_headers(url: &str, auth: &[(String, String)]) -> Vec<(String, String)> {
     let Ok(u) = net::parse_url(url) else { return vec![] };
+    if u.scheme != "https" || u.port != 443 { return vec![]; }
     for (pat, tok) in auth {
         if u.host == *pat || u.host.ends_with(&format!(".{pat}")) {
             return vec![("Authorization".into(), format!("Bearer {tok}"))];
@@ -1240,7 +1242,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         let mut seed_store: HashMap<String, String> = HashMap::new();
         if let Ok(base) = net::parse_url(base_url) {
             for (pat, tok) in &opts.auth {
-                if base.host == *pat || base.host.ends_with(&format!(".{pat}")) {
+                if base.scheme == "https" && base.port == 443 && (base.host == *pat || base.host.ends_with(&format!(".{pat}"))) {
                     match pat.as_str() {
                         "jobsift.app" => { seed_store.insert("jobsift_token".into(), tok.clone()); }
                         "thriveos.pro" => { seed_store.insert("thriveos_client_token".into(), tok.clone()); }

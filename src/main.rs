@@ -158,12 +158,21 @@ fn auth_host_matches(pattern: &str, host: &str) -> bool {
     host == pattern || host.ends_with(&format!(".{pattern}"))
 }
 
+/// Credentials only ever go to explicitly trusted origins: HTTPS on the
+/// default port, host exact-or-subdomain of a configured pattern
+/// (dx1 re-review finding 3 — hostname suffix alone allowed http://
+/// and alternate-port credential sends).
+const TRUSTED_AUTH_PORT: u16 = 443;
+fn auth_applies_to(u: &net::Url, pattern: &str) -> bool {
+    u.scheme == "https" && u.port == TRUSTED_AUTH_PORT && auth_host_matches(pattern, &u.host)
+}
+
 /// Authorization headers for a request URL from resolved (pattern, token)
-/// pairs: first matching host pattern wins; empty when nothing matches.
+/// pairs: first matching trusted origin wins; empty when nothing matches.
 fn auth_headers_for(url: &str, resolved: &[(String, String)]) -> Vec<(String, String)> {
     let Ok(u) = net::parse_url(url) else { return vec![] };
     for (pat, tok) in resolved {
-        if auth_host_matches(pat, &u.host) {
+        if auth_applies_to(&u, pat) {
             return vec![("Authorization".into(), format!("Bearer {tok}"))];
         }
     }
@@ -319,7 +328,7 @@ fn resolve_auth(o: &Opts, input_url: &str) -> Vec<(String, String)> {
     if !input_url.starts_with("http://") && !input_url.starts_with("https://") { return out; }
     let Ok(u) = net::parse_url(input_url) else { return out };
     for e in &o.auth {
-        if !auth_host_matches(&e.host, &u.host) { continue; }
+        if !auth_applies_to(&u, &e.host) { continue; }
         if !e.bearer.is_empty() {
             out.push((e.host.clone(), e.bearer.clone()));
         } else if !e.login_url.is_empty() {
@@ -514,11 +523,29 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, Str
             }
         }
         if urls.is_empty() { break; }
+        // In-fetch budgets (dx1 re-review): each worker gets only the
+        // remaining deadline slice, and completed bodies charge a shared
+        // wave budget as they arrive (whole wave is capped, not just
+        // retained primed bytes).
+        let wave_bytes = std::sync::atomic::AtomicUsize::new(0);
         let fetched = parallel_map(&urls, |u| {
             let t = Instant::now();
+            let remaining = deadline.saturating_sub(t_start.elapsed()).as_millis() as u64;
+            if remaining == 0 {
+                return (Err("prefetch deadline exceeded".to_string()), 0);
+            }
             let mut o2 = sopts.clone();
+            o2.timeout_ms = remaining.min(sopts.timeout_ms.max(1));
             o2.headers = auth_headers_for(u, auth);
-            let r = net::fetch(u, &o2);
+            let r = match net::fetch(u, &o2) {
+                Ok(resp) => {
+                    let total = wave_bytes.fetch_add(resp.body.len(), std::sync::atomic::Ordering::Relaxed) + resp.body.len();
+                    if total > PREFETCH_MAX_BYTES * 2 {
+                        Err("prefetch byte budget exceeded".to_string())
+                    } else { Ok(resp) }
+                }
+                Err(e) => Err(e),
+            };
             (r, t.elapsed().as_millis() as u64)
         });
         let mut next_level: Vec<(String, String)> = Vec::new();
@@ -531,6 +558,9 @@ fn prefetch_modules(entries: &[(String, String)], o: &Opts, auth: &[(String, Str
                     primed_bytes += code.len();
                     primed.push((url.clone(), code.clone()));
                     if resp.final_url != url {
+                        // Alias entry retains a second copy: account it.
+                        if primed_bytes + code.len() > PREFETCH_MAX_BYTES { continue; }
+                        primed_bytes += code.len();
                         seen.insert(resp.final_url.clone());
                         primed.push((resp.final_url.clone(), code.clone()));
                     }
@@ -790,18 +820,19 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         }
         let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![], chunk_hook: None, method: String::new(), body: vec![] };
         let external: Vec<usize> = jobs.iter().enumerate().filter_map(|(i, j)| matches!(j, ScriptJob::External { .. }).then_some(i)).collect();
-        // Take over speculative state. No global join barrier (dx1 finding
-        // 6): confirmed misses start fetching immediately in parallel_map;
-        // a worker joins only its own script's speculative handle, and
-        // only successful speculative results are reused (Err falls back
-        // to an ordinary fetch — a wrong-base guess must never poison).
+        // Speculative state takeover (dx1 re-review findings 1+collector):
+        // - Exact-key only. Speculative fetches resolved against the
+        //   *request* URL; after a redirect the accepted document URL may
+        //   differ (e.g. /old/ -> /new/), and a result fetched for the old
+        //   directory is a DIFFERENT resource — never substitute it.
+        // - One result per confirmed URL (deduped), and misses are
+        //   scheduled in their own wave BEFORE any speculative waits, so
+        //   joins can never delay confirmed fetches. Only Ok speculative
+        //   results are reused; Err/absent falls back to ordinary fetch.
         let (spec_results, spec_handles) = match &spec_scanner {
             Some(sc) => {
-                let (results, handles) = {
-                    let g = sc.lock().unwrap();
-                    (g.results.clone(), g.handles.clone())
-                };
-                (results, handles)
+                let g = sc.lock().unwrap();
+                (g.results.clone(), g.handles.clone())
             }
             None => (
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -810,37 +841,67 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         };
         let spec_hits = std::sync::atomic::AtomicUsize::new(0);
         let t_scripts = Instant::now();
-        let mut fetched = parallel_map(&external, |&i| {
-            let ScriptJob::External { url, src, .. } = &jobs[i] else { unreachable!("external index") };
-            // Speculative fetches resolved against the *initial* URL;
-            // after a redirect the collector resolves vs the final URL —
-            // try both keys.
-            let alt = net::resolve(input, src);
-            let mut keys = vec![url.clone()];
-            if alt != *url { keys.push(alt); }
-            for key in &keys {
-                if let Ok(map) = spec_results.lock() {
-                    if let Some((Ok(resp), ms)) = map.get(key) {
-                        spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return (i, Ok(resp.clone()), *ms);
-                    }
+        // Dedupe confirmed external URLs (document order preserved).
+        let mut uniq_urls: Vec<String> = Vec::new();
+        {
+            let mut seen_u: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for &i in &external {
+                if let ScriptJob::External { url, .. } = &jobs[i] {
+                    if seen_u.insert(url.clone()) { uniq_urls.push(url.clone()); }
                 }
-                let handle = spec_handles.lock().ok().and_then(|mut m| m.remove(key));
-                if let Some(h) = handle {
-                    let _ = h.join();
-                    if let Ok(map) = spec_results.lock() {
-                        if let Some((Ok(resp), ms)) = map.get(key) {
-                            spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return (i, Ok(resp.clone()), *ms);
-                        }
-                    }
+            }
+        }
+        let mut resolved: std::collections::HashMap<String, (Result<net::Response, String>, u64)> = std::collections::HashMap::new();
+        let mut miss_urls: Vec<String> = Vec::new();
+        let mut wait_urls: Vec<String> = Vec::new();
+        for url in &uniq_urls {
+            let done_ok = spec_results.lock().ok().and_then(|m| m.get(url).and_then(|(r, ms)| if r.is_ok() { Some((r.clone(), *ms)) } else { None }));
+            if let Some((r, ms)) = done_ok {
+                spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                resolved.insert(url.clone(), (r, ms));
+            } else if spec_handles.lock().map(|h| h.contains_key(url)).unwrap_or(false) {
+                wait_urls.push(url.clone());
+            } else {
+                miss_urls.push(url.clone());
+            }
+        }
+        // Wave 1: confirmed misses fetch immediately (no waits ahead of them).
+        let miss_fetched = parallel_map(&miss_urls, |url| {
+            let t = Instant::now();
+            let mut o2 = sopts.clone();
+            o2.headers = auth_headers_for(url, &resolved_auth);
+            (net::fetch(url, &o2), t.elapsed().as_millis() as u64)
+        });
+        for (url, (res, ms)) in miss_urls.into_iter().zip(miss_fetched) {
+            resolved.insert(url, (res, ms));
+        }
+        // Wave 2: join only this URL speculative handle, reuse on Ok,
+        // otherwise fall back to an ordinary fetch for that URL.
+        let wait_fetched = parallel_map(&wait_urls, |url| {
+            let handle = spec_handles.lock().ok().and_then(|mut m| m.remove(url));
+            if let Some(h) = handle { let _ = h.join(); }
+            if let Ok(map) = spec_results.lock() {
+                if let Some((Ok(resp), ms)) = map.get(url) {
+                    spec_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return (Ok(resp.clone()), *ms);
                 }
             }
             let t = Instant::now();
             let mut o2 = sopts.clone();
             o2.headers = auth_headers_for(url, &resolved_auth);
-            (i, net::fetch(url, &o2), t.elapsed().as_millis() as u64)
+            (net::fetch(url, &o2), t.elapsed().as_millis() as u64)
         });
+        for (url, (res, ms)) in wait_urls.into_iter().zip(wait_fetched) {
+            resolved.insert(url, (res, ms));
+        }
+        // Reassemble into document order (one result per confirmed URL).
+        let mut fetched: Vec<(usize, Result<net::Response, String>, u64)> = Vec::with_capacity(external.len());
+        for &i in &external {
+            if let ScriptJob::External { url, .. } = &jobs[i] {
+                let (res, ms) = resolved.get(url).cloned().unwrap_or_else(|| (Err("script fetch missing".into()), 0));
+                fetched.push((i, res, ms));
+            }
+        }
         fetched.sort_by_key(|(i, _, _)| *i); // explicit: results back in document order
         let phase_timing = std::env::var_os("DIXIE_TIMING").is_some();
         if phase_timing { eprintln!("[timing] script_fetch={}ms ({} external, {} speculative hits)", t_scripts.elapsed().as_millis(), external.len(), spec_hits.load(std::sync::atomic::Ordering::Relaxed)); }

@@ -163,9 +163,21 @@ pub fn fetch(url: &str, opts: &Options) -> Result<Response, String> {
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp.header("location") {
                 let next = resolve(&current, loc);
-                // Credentials never follow an origin change on redirect.
                 if let Ok(np) = parse_url(&next) {
-                    if origin_changed(&parsed, &np) { strip_credentials(&mut hop_opts.headers); }
+                    let has_auth = hop_opts.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+                    match redirect_action(resp.status, &parsed, &np, &hop_opts.method, !hop_opts.body.is_empty(), has_auth) {
+                        RedirectAction::Refuse => {
+                            return Err(format!("SSRF_BLOCKED: refusing cross-origin redirect of credential-bearing request: {} -> {}", parsed.origin(), np.origin()));
+                        }
+                        RedirectAction::FollowAsGet => {
+                            hop_opts.method = String::new();
+                            hop_opts.body = vec![];
+                            if origin_changed(&parsed, &np) { strip_credentials(&mut hop_opts.headers); }
+                        }
+                        RedirectAction::Follow => {
+                            if origin_changed(&parsed, &np) { strip_credentials(&mut hop_opts.headers); }
+                        }
+                    }
                 }
                 current = next;
                 continue;
@@ -274,8 +286,33 @@ fn conn_peer_allowed(conn: &Conn, allow_private: bool) -> bool {
     };
     match peer {
         Ok(addr) => addr_allowed(&addr, allow_private),
-        Err(_) => true, // cannot determine; connect-time check already ran
+        // Unverifiable peer: discard rather than reuse (the pooled
+        // connection may have been opened under a permissive policy).
+        Err(_) => false,
     }
+}
+
+/// What a redirect hop may do with the in-flight request (dx1 finding 2):
+/// - Refuse: credential-bearing requests (body present or Authorization
+///   header set) must never be resent to a different origin.
+/// - FollowAsGet: 301/302/303 rewrite non-GET to GET and drop the body
+///   (RFC 9110 semantics), same-origin only when a body was present.
+/// - Follow: 307/308 preserve method+body (same-origin), any GET/HEAD
+///   follows freely (headers already origin-stripped by the caller).
+#[derive(Debug, PartialEq)]
+enum RedirectAction { Follow, FollowAsGet, Refuse }
+
+fn redirect_action(status: u16, from: &Url, to: &Url, method: &str, has_body: bool, has_auth: bool) -> RedirectAction {
+    let cross_origin = origin_changed(from, to);
+    let is_get = method.is_empty() || method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+    if cross_origin && (has_body || has_auth) { return RedirectAction::Refuse; }
+    if !is_get && matches!(status, 301 | 302 | 303) {
+        // Method rewrite drops the body; cross-origin already refused
+        // above when a body/auth was present.
+        return RedirectAction::FollowAsGet;
+    }
+    if !is_get && has_body && cross_origin { return RedirectAction::Refuse; }
+    RedirectAction::Follow
 }
 
 // ---------------------------------------------------------------------------
@@ -991,6 +1028,28 @@ mod tests {
 
     fn headers(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_lowercase(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn redirect_action_semantics() {
+        let a = parse_url("https://jobsift.app/api/auth/login").unwrap();
+        let same = parse_url("https://jobsift.app/login").unwrap();
+        let cross = parse_url("https://evil.example.com/collect").unwrap();
+        let cross_port = parse_url("https://jobsift.app:8443/login").unwrap();
+        let http_same_host = parse_url("http://jobsift.app/login").unwrap();
+        // Credential-bearing POST: cross-origin (incl. port/scheme) refused.
+        assert_eq!(redirect_action(302, &a, &cross, "POST", true, false), RedirectAction::Refuse);
+        assert_eq!(redirect_action(307, &a, &cross_port, "POST", true, false), RedirectAction::Refuse);
+        assert_eq!(redirect_action(307, &a, &http_same_host, "POST", true, false), RedirectAction::Refuse);
+        assert_eq!(redirect_action(301, &a, &cross, "GET", false, true), RedirectAction::Refuse);
+        // Same-origin POST: 301/302/303 rewrite to GET, 307/308 preserve.
+        assert_eq!(redirect_action(302, &a, &same, "POST", true, false), RedirectAction::FollowAsGet);
+        assert_eq!(redirect_action(303, &a, &same, "POST", true, false), RedirectAction::FollowAsGet);
+        assert_eq!(redirect_action(307, &a, &same, "POST", true, false), RedirectAction::Follow);
+        assert_eq!(redirect_action(308, &a, &same, "POST", true, false), RedirectAction::Follow);
+        // Plain GET follows anywhere (headers stripped by caller).
+        assert_eq!(redirect_action(302, &a, &cross, "GET", false, false), RedirectAction::Follow);
+        assert_eq!(redirect_action(301, &a, &cross, "", false, false), RedirectAction::Follow);
     }
 
     #[test]
