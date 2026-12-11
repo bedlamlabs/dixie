@@ -1,0 +1,384 @@
+{
+ "label": "2026-12-11-rust-slice",
+ "runsPerEngine": 3,
+ "scenarios": {
+  "https://example.com": {
+   "dixie-rust": {
+    "medianWallMs": 207,
+    "medianRssMB": 13,
+    "medianOutKB": 1.2,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 215,
+      "rssMB": 13,
+      "rc": 0,
+      "outBytes": 1256
+     },
+     {
+      "wallMs": 206,
+      "rssMB": 13,
+      "rc": 0,
+      "outBytes": 1256
+     },
+     {
+      "wallMs": 207,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 1256
+     }
+    ]
+   },
+   "dixie-ts": {
+    "medianWallMs": 374,
+    "medianRssMB": 71,
+    "medianOutKB": 0.9,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 374,
+      "rssMB": 70,
+      "rc": 0,
+      "outBytes": 952
+     },
+     {
+      "wallMs": 365,
+      "rssMB": 71,
+      "rc": 0,
+      "outBytes": 952
+     },
+     {
+      "wallMs": 374,
+      "rssMB": 71,
+      "rc": 0,
+      "outBytes": 952
+     }
+    ]
+   },
+   "lightpanda-md": {
+    "medianWallMs": 209,
+    "medianRssMB": 22,
+    "medianOutKB": 1.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 361,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 209,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 207,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     }
+    ]
+   },
+   "lightpanda-md-w2s": {
+    "medianWallMs": 218,
+    "medianRssMB": 22,
+    "medianOutKB": 1.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 205,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 218,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     },
+     {
+      "wallMs": 226,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1344
+     }
+    ]
+   },
+   "lightpanda-semantic": {
+    "medianWallMs": 210,
+    "medianRssMB": 22,
+    "medianOutKB": 1.4,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 206,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1462
+     },
+     {
+      "wallMs": 210,
+      "rssMB": 23,
+      "rc": 0,
+      "outBytes": 1462
+     },
+     {
+      "wallMs": 225,
+      "rssMB": 22,
+      "rc": 0,
+      "outBytes": 1462
+     }
+    ]
+   },
+   "chrome-dumpdom": {
+    "medianWallMs": 1332,
+    "medianRssMB": 192,
+    "medianOutKB": 2.3,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 2650,
+      "rssMB": 192,
+      "rc": 0,
+      "outBytes": 2375
+     },
+     {
+      "wallMs": 1332,
+      "rssMB": 190,
+      "rc": 0,
+      "outBytes": 2375
+     },
+     {
+      "wallMs": 1319,
+      "rssMB": 193,
+      "rc": 0,
+      "outBytes": 2375
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 59,
+    "medianRssMB": 6,
+    "medianOutKB": 0.6,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 64,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 577
+     },
+     {
+      "wallMs": 59,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 577
+     },
+     {
+      "wallMs": 52,
+      "rssMB": 7,
+      "rc": 0,
+      "outBytes": 577
+     }
+    ]
+   }
+  },
+  "https://jobsift.app": {
+   "dixie-rust": {
+    "medianWallMs": 488,
+    "medianRssMB": 14,
+    "medianOutKB": 59.6,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 468,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 60988
+     },
+     {
+      "wallMs": 488,
+      "rssMB": 14,
+      "rc": 0,
+      "outBytes": 60988
+     },
+     {
+      "wallMs": 656,
+      "rssMB": 15,
+      "rc": 0,
+      "outBytes": 60988
+     }
+    ]
+   },
+   "dixie-ts": {
+    "medianWallMs": 548,
+    "medianRssMB": 75,
+    "medianOutKB": 35.5,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 539,
+      "rssMB": 76,
+      "rc": 0,
+      "outBytes": 36317
+     },
+     {
+      "wallMs": 566,
+      "rssMB": 74,
+      "rc": 0,
+      "outBytes": 36319
+     },
+     {
+      "wallMs": 548,
+      "rssMB": 75,
+      "rc": 0,
+      "outBytes": 36317
+     }
+    ]
+   },
+   "lightpanda-md": {
+    "medianWallMs": 5167,
+    "medianRssMB": 31,
+    "medianOutKB": 4.9,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 5167,
+      "rssMB": 32,
+      "rc": 0,
+      "outBytes": 5047
+     },
+     {
+      "wallMs": 5197,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5047
+     },
+     {
+      "wallMs": 5153,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5047
+     }
+    ]
+   },
+   "lightpanda-md-w2s": {
+    "medianWallMs": 2202,
+    "medianRssMB": 31,
+    "medianOutKB": 4.9,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 2199,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5047
+     },
+     {
+      "wallMs": 2202,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5047
+     },
+     {
+      "wallMs": 2202,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 5047
+     }
+    ]
+   },
+   "lightpanda-semantic": {
+    "medianWallMs": 5155,
+    "medianRssMB": 31,
+    "medianOutKB": 7.4,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 5155,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 7614
+     },
+     {
+      "wallMs": 5157,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 7614
+     },
+     {
+      "wallMs": 5143,
+      "rssMB": 31,
+      "rc": 0,
+      "outBytes": 7614
+     }
+    ]
+   },
+   "chrome-dumpdom": {
+    "medianWallMs": 1713,
+    "medianRssMB": 184,
+    "medianOutKB": 51.0,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 2456,
+      "rssMB": 183,
+      "rc": 0,
+      "outBytes": 52186
+     },
+     {
+      "wallMs": 1534,
+      "rssMB": 186,
+      "rc": 0,
+      "outBytes": 52186
+     },
+     {
+      "wallMs": 1713,
+      "rssMB": 184,
+      "rc": 0,
+      "outBytes": 52186
+     }
+    ]
+   },
+   "curl": {
+    "medianWallMs": 89,
+    "medianRssMB": 7,
+    "medianOutKB": 50.5,
+    "okRuns": 3,
+    "runs": [
+     {
+      "wallMs": 75,
+      "rssMB": 6,
+      "rc": 0,
+      "outBytes": 51718
+     },
+     {
+      "wallMs": 89,
+      "rssMB": 7,
+      "rc": 0,
+      "outBytes": 51718
+     },
+     {
+      "wallMs": 100,
+      "rssMB": 7,
+      "rc": 0,
+      "outBytes": 51718
+     }
+    ]
+   }
+  }
+ },
+ "dixieRustStartup": {
+  "wallMs": 11,
+  "rssMB": 1,
+  "rc": 0,
+  "outBytes": 37
+ },
+ "budgetFailures": [
+  "https://example.com wall 207ms > 25% budget 160ms",
+  "https://jobsift.app wall 488ms > 25% budget 372ms"
+ ]
+}

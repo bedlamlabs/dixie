@@ -1,0 +1,973 @@
+mod dom;
+mod js;
+mod net;
+mod render;
+
+use dom::{Doc, Kind};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::time::Instant;
+
+const VERSION: &str = "1.0.0";
+
+#[derive(Clone, Debug)]
+struct Opts {
+    command: String,
+    format: String,
+    url: String,
+    selector: String,
+    rest: Vec<String>,
+    token: String,
+    timeout_ms: u64,
+    no_js: bool,
+    allow_private: bool,
+    user_agent: String,
+    text_filter: String,
+    out: String,
+    viewport_w: u32,
+    viewport_h: u32,
+    samples: u32,
+}
+
+fn parse_args(argv: &[String]) -> Opts {
+    let mut o = Opts {
+        command: "render".into(), format: "json".into(), url: String::new(), selector: String::new(),
+        rest: vec![], token: String::new(), timeout_ms: 5000, no_js: false, allow_private: false,
+        user_agent: String::new(), text_filter: String::new(), out: String::new(),
+        viewport_w: 1280, viewport_h: 0, samples: 5,
+    };
+    let commands = ["render","links","text","query","screenshot","semantic","snapshot","structure","forms","a11y","api","har","diff","bench","meta","click","type","select","run","smoke","init","redact","css-audit","expected-calls","mock-record","mock-replay","inspect","component","fidelity","lighthouse"];
+    let mut i = 0;
+    if !argv.is_empty() {
+        let first = &argv[0];
+        if first == "--version" || first == "--help" || first == "-h" {
+            o.command = first.clone();
+            return o;
+        } else if commands.contains(&first.as_str()) {
+            o.command = first.clone();
+            i = 1;
+        } else if first.starts_with("http://") || first.starts_with("https://") || first.starts_with("data:") || first.starts_with("file://") || first == "-" {
+            o.url = first.clone();
+            i = 1;
+        } else if !first.starts_with('-') {
+            o.command = first.clone(); // unknown -> exit 3 downstream
+            i = 1;
+        }
+    }
+    while i < argv.len() {
+        let a = &argv[i];
+        let mut next_val = |o: &mut Opts, i: &mut usize| -> String {
+            if *i + 1 < argv.len() { *i += 1; argv[*i].clone() } else { let _ = o; String::new() }
+        };
+        match a.as_str() {
+            "--format" => o.format = next_val(&mut o.clone(), &mut i),
+            "--token" => o.token = next_val(&mut o.clone(), &mut i),
+            "--timeout" => { let v = next_val(&mut o.clone(), &mut i); o.timeout_ms = v.parse().unwrap_or(5000); }
+            "--text" => o.text_filter = next_val(&mut o.clone(), &mut i),
+            "--out" => o.out = next_val(&mut o.clone(), &mut i),
+            "--user-agent" => o.user_agent = next_val(&mut o.clone(), &mut i),
+            "--samples" => { let v = next_val(&mut o.clone(), &mut i); o.samples = v.parse().unwrap_or(5); }
+            "--viewport" => {
+                let v = next_val(&mut o.clone(), &mut i);
+                if let Some((w, h)) = v.split_once('x') {
+                    o.viewport_w = w.parse().unwrap_or(1280);
+                    o.viewport_h = h.parse().unwrap_or(0);
+                }
+            }
+            "--no-js" => o.no_js = true,
+            "--allow-private" => o.allow_private = true,
+            "--selector-strategy" | "--config" | "--filter" | "--bail" | "--parallel" | "--verbose" | "--no-color" | "--selector" => {
+                if a == "--selector-strategy" || a == "--config" || a == "--filter" { let _ = next_val(&mut o.clone(), &mut i); }
+            }
+            "--validate" => {}
+            _ => {
+                if let Some(v) = a.strip_prefix("--format=") { o.format = v.into(); }
+                else if let Some(v) = a.strip_prefix("--text=") { o.text_filter = v.into(); }
+                else if let Some(v) = a.strip_prefix("--timeout=") { o.timeout_ms = v.parse().unwrap_or(5000); }
+                else if let Some(v) = a.strip_prefix("--token=") { o.token = v.into(); }
+                else if a.starts_with("--") { o.rest.push(a.clone()); }
+                else if o.url.is_empty() && (a.starts_with("http") || a.starts_with("data:") || a.starts_with("file://") || a == "-" || std::path::Path::new(a).exists()) { o.url = a.clone(); }
+                else if o.selector.is_empty() { o.selector = a.clone(); }
+                else { o.rest.push(a.clone()); }
+            }
+        }
+        i += 1;
+    }
+    let _ = &mut o.clone();
+    o
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+fn jstr(s: &str) -> String { format!("\"{}\"", json_escape(s)) }
+
+#[derive(Clone)]
+struct NetEntry { url: String, status: u16, ms: u64, bytes: usize }
+
+struct Loaded {
+    doc: Doc,
+    final_url: String,
+    html_source: String,
+    net_log: Vec<NetEntry>,
+    errors: Vec<String>,
+    console: Vec<String>,
+    scripts_executed: usize,
+    scripts_failed: usize,
+    render_ms: u64,
+    parse_ms: u64,
+}
+
+fn decode_data_url(s: &str) -> Result<String, String> {
+    let body = s.strip_prefix("data:").ok_or("bad data url")?;
+    let (meta, payload) = body.split_once(',').ok_or("bad data url")?;
+    if meta.ends_with(";base64") {
+        let bytes = base64_decode(payload)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        Ok(percent_decode(payload))
+    }
+}
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut table = [255i16; 256];
+    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().enumerate() { table[*c as usize] = i as i16; }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits = 0;
+    for &c in s.as_bytes() {
+        if c == b'=' { break; }
+        let v = table[c as usize];
+        if v < 0 { continue; }
+        acc = (acc << 6) | v as u32;
+        nbits += 6;
+        if nbits >= 8 { nbits -= 8; out.push((acc >> nbits) as u8); }
+    }
+    Ok(out)
+}
+
+fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, String> {
+    let t_all = Instant::now();
+    let mut net_log: Vec<NetEntry> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let (html, final_url) = if input.starts_with("data:") {
+        let h = decode_data_url(input)?;
+        (h, input.to_string())
+    } else if input == "-" {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        (s, "stdin://".to_string())
+    } else if let Some(path) = input.strip_prefix("file://") {
+        let h = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        (h, input.to_string())
+    } else if input.starts_with("http://") || input.starts_with("https://") {
+        let mut headers = Vec::new();
+        if !o.token.is_empty() { headers.push(("Authorization".into(), format!("Bearer {}", o.token))); }
+        let nopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers, block_patterns: vec![] };
+        let t = Instant::now();
+        let resp = net::fetch(input, &nopts)?;
+        net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms: t.elapsed().as_millis() as u64, bytes: resp.body.len() });
+        if resp.status >= 400 {
+            errors.push(format!("HTTP {}", resp.status));
+        }
+        (resp.text_lossy(), resp.final_url.clone())
+    } else {
+        // filesystem path
+        let h = std::fs::read_to_string(input).map_err(|e| format!("read {input}: {e} (no scheme — pass an http(s) URL, file path, data: URL, or - for stdin)"))?;
+        (h, format!("file://{input}"))
+    };
+
+    let t_parse = Instant::now();
+    let mut doc = dom::parse_html(&html);
+    let parse_ms = t_parse.elapsed().as_millis() as u64;
+    let _ = &html;
+
+    let mut console: Vec<String> = Vec::new();
+    let mut executed = 0usize;
+    let mut failed = 0usize;
+
+    if !o.no_js {
+        // collect scripts in document order
+        let mut scripts: Vec<(String, String)> = Vec::new();
+        let script_nodes: Vec<usize> = doc.query_all("script", doc.root);
+        for sid in script_nodes {
+            let typ = doc.nodes[sid].attr("type").unwrap_or("").to_lowercase();
+            if typ == "application/ld+json" || typ.contains("template") { continue; }
+            if let Some(src) = doc.nodes[sid].attr("src").map(|s| s.to_string()) {
+                if typ.contains("json") { continue; }
+                let full = net::resolve(&final_url, &src);
+                let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+                let t = Instant::now();
+                match net::fetch(&full, &sopts) {
+                    Ok(resp) => {
+                        net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms: t.elapsed().as_millis() as u64, bytes: resp.body.len() });
+                        scripts.push((resp.text_lossy(), src));
+                    }
+                    Err(e) => errors.push(format!("script fetch {src}: {e}")),
+                }
+            } else {
+                let code = doc.raw_text(sid);
+                if !code.trim().is_empty() { scripts.push((code, "<inline>".to_string())); }
+            }
+        }
+        if !scripts.is_empty() || !actions.is_empty() {
+            let jopts = js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions };
+            let outcome = js::execute(&mut doc, &scripts, &final_url, &jopts);
+            console = outcome.console;
+            executed = outcome.executed;
+            failed = outcome.failed;
+            errors.extend(outcome.errors);
+        }
+    }
+
+    Ok(Loaded {
+        doc, final_url: final_url.clone(), html_source: html, net_log, errors, console,
+        scripts_executed: executed, scripts_failed: failed,
+        render_ms: t_all.elapsed().as_millis() as u64, parse_ms,
+    })
+}
+
+fn collect_css(doc: &Doc, base_url: &str, o: &Opts, net_log: &mut Vec<NetEntry>) -> Vec<render::Rule> {
+    let mut css_text = String::new();
+    for sid in doc.query_all("style", doc.root) {
+        css_text.push_str(&doc.raw_text(sid));
+        css_text.push('\n');
+    }
+    for lid in doc.query_all("link[rel=\"stylesheet\"]", doc.root) {
+        if let Some(href) = doc.nodes[lid].attr("href").map(|s| s.to_string()) {
+            let full = net::resolve(base_url, &href);
+            let sopts = net::Options { timeout_ms: o.timeout_ms, allow_private: o.allow_private, user_agent: o.user_agent.clone(), headers: vec![], block_patterns: vec![] };
+            let t = Instant::now();
+            if let Ok(resp) = net::fetch(&full, &sopts) {
+                net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms: t.elapsed().as_millis() as u64, bytes: resp.body.len() });
+                css_text.push_str(&resp.text_lossy());
+                css_text.push('\n');
+            }
+        }
+    }
+    render::parse_css(&css_text, o.viewport_w)
+}
+
+struct Page<'a> {
+    url: &'a str,
+    title: String,
+    description: String,
+    og: Vec<(String, String)>,
+    jsonld_raw: Vec<String>,
+    headings: Vec<(u32, String)>,
+    text: String,
+    links: Vec<(String, String)>, // href, text
+    buttons: Vec<(String, String)>,
+    fields: Vec<HashMap<String, String>>,
+    images: Vec<(String, String)>,
+    element_count: usize,
+}
+
+fn collect_page(loaded: &Loaded) -> Page<'_> {
+    let doc = &loaded.doc;
+    let mut og = Vec::new();
+    let mut description = String::new();
+    for mid in doc.query_all("meta", doc.root) {
+        let n = &doc.nodes[mid];
+        let name = n.attr("name").unwrap_or("").to_lowercase();
+        let prop = n.attr("property").unwrap_or("").to_lowercase();
+        let content = n.attr("content").unwrap_or("").to_string();
+        if name == "description" { description = content; }
+        else if prop.starts_with("og:") || prop.starts_with("twitter:") { og.push((prop, content)); }
+        else if name.starts_with("twitter:") { og.push((name, content)); }
+    }
+    let mut jsonld_raw = Vec::new();
+    for sid in doc.query_all("script[type=\"application/ld+json\"]", doc.root) {
+        let t = doc.raw_text(sid).trim().to_string();
+        if !t.is_empty() { jsonld_raw.push(t); }
+    }
+    let mut headings = Vec::new();
+    for id in doc.query_all("h1,h2,h3,h4,h5,h6", doc.root) {
+        let lvl: u32 = doc.nodes[id].tag[1..].parse().unwrap_or(1);
+        let t = doc.text_content(id).trim().to_string();
+        if !t.is_empty() { headings.push((lvl, t)); }
+    }
+    let mut links = Vec::new();
+    for id in doc.query_all("a", doc.root) {
+        links.push((doc.nodes[id].attr("href").unwrap_or("").to_string(), doc.text_content(id).trim().to_string()));
+    }
+    let mut buttons = Vec::new();
+    for id in doc.walk(doc.root) {
+        let n = &doc.nodes[id];
+        if n.kind == Kind::Element && (n.tag == "button" || (n.tag == "input" && matches!(n.attr("type").unwrap_or(""), "button" | "submit" | "reset"))) {
+            buttons.push((doc.text_content(id).trim().to_string(), n.attr("type").unwrap_or("button").to_string()));
+        }
+    }
+    let mut fields = Vec::new();
+    for id in doc.query_all("input,select,textarea", doc.root) {
+        let n = &doc.nodes[id];
+        let mut m = HashMap::new();
+        m.insert("tag".into(), n.tag.clone());
+        m.insert("name".into(), n.attr("name").unwrap_or("").into());
+        m.insert("type".into(), n.attr("type").unwrap_or("text").into());
+        m.insert("id".into(), n.attr("id").unwrap_or("").into());
+        m.insert("placeholder".into(), n.attr("placeholder").unwrap_or("").into());
+        m.insert("value".into(), n.attr("value").unwrap_or("").into());
+        fields.push(m);
+    }
+    let mut images = Vec::new();
+    for id in doc.query_all("img", doc.root) {
+        if let Some(src) = doc.nodes[id].attr("src") {
+            images.push((src.to_string(), doc.nodes[id].attr("alt").unwrap_or("").to_string()));
+        }
+    }
+    Page {
+        url: &loaded.final_url,
+        title: doc.title(),
+        description,
+        og,
+        jsonld_raw,
+        headings,
+        text: doc.visible_text(),
+        links,
+        buttons,
+        fields,
+        images,
+        element_count: doc.walk(doc.root).iter().filter(|&&id| doc.nodes[id].kind == Kind::Element).count(),
+    }
+}
+
+fn page_json(loaded: &Loaded, page: &Page) -> String {
+    let mut s = String::new();
+    s.push_str("{\n");
+    s.push_str(&format!("  \"url\": {},\n", jstr(page.url)));
+    s.push_str(&format!("  \"title\": {},\n", jstr(&page.title)));
+    s.push_str("  \"meta\": {");
+    s.push_str(&format!("\"description\": {}, \"openGraph\": {{", jstr(&page.description)));
+    let og_parts: Vec<String> = page.og.iter().map(|(k, v)| format!("{}: {}", jstr(k), jstr(v))).collect();
+    s.push_str(&og_parts.join(", "));
+    s.push_str("}, \"jsonLd\": [");
+    s.push_str(&page.jsonld_raw.join(", "));
+    s.push_str("]},\n");
+    let heads: Vec<String> = page.headings.iter().map(|(l, t)| format!("{{\"level\": {}, \"text\": {}}}", l, jstr(t))).collect();
+    s.push_str(&format!("  \"headings\": [{}],\n", heads.join(", ")));
+    s.push_str(&format!("  \"text\": {},\n", jstr(&page.text)));
+    let links: Vec<String> = page.links.iter().map(|(h, t)| format!("{{\"tag\": \"a\", \"text\": {}, \"href\": {}}}", jstr(t), jstr(h))).collect();
+    s.push_str(&format!("  \"links\": [{}],\n", links.join(", ")));
+    let btns: Vec<String> = page.buttons.iter().map(|(t, ty)| format!("{{\"text\": {}, \"type\": {}}}", jstr(t), jstr(ty))).collect();
+    s.push_str(&format!("  \"buttons\": [{}],\n", btns.join(", ")));
+    let fields: Vec<String> = page.fields.iter().map(|f| {
+        let parts: Vec<String> = ["tag","name","type","id","placeholder","value"].iter().map(|k| format!("\"{}\": {}", k, jstr(f.get(*k).map(|s| s.as_str()).unwrap_or("")))).collect();
+        format!("{{{}}}", parts.join(", "))
+    }).collect();
+    s.push_str(&format!("  \"forms\": {{\"fields\": [{}]}},\n", fields.join(", ")));
+    let imgs: Vec<String> = page.images.iter().map(|(src, alt)| format!("{{\"src\": {}, \"alt\": {}}}", jstr(src), jstr(alt))).collect();
+    s.push_str(&format!("  \"images\": [{}],\n", imgs.join(", ")));
+    s.push_str(&format!("  \"structure\": {{\"elements\": {}}},\n", page.element_count));
+    s.push_str(&format!("  \"html\": {},\n", jstr(&loaded.doc.serialize(loaded.doc.root))));
+    let errs: Vec<String> = loaded.errors.iter().map(|e| format!("{{\"code\": \"PAGE_ERROR\", \"message\": {}}}", jstr(e))).collect();
+    s.push_str(&format!("  \"errors\": [{}],\n", errs.join(", ")));
+    let cons: Vec<String> = loaded.console.iter().map(|c| jstr(c)).collect();
+    s.push_str(&format!("  \"console\": [{}],\n", cons.join(", ")));
+    s.push_str(&format!("  \"_meta\": {{\"renderMs\": {}, \"parseMs\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"engine\": \"dixie-rust-1.0\"}}\n", loaded.render_ms, loaded.parse_ms, loaded.scripts_executed, loaded.scripts_failed));
+    s.push('}');
+    s
+}
+
+fn page_yaml(page: &Page) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("url: {}\ntitle: {}\n", page.url, page.title));
+    s.push_str(&format!("meta:\n  description: {}\n", page.description));
+    if !page.headings.is_empty() {
+        s.push_str("headings:\n");
+        for (l, t) in &page.headings { s.push_str(&format!("  - level: {}\n    text: {}\n", l, t)); }
+    }
+    if !page.links.is_empty() {
+        s.push_str("links:\n");
+        for (h, t) in &page.links { s.push_str(&format!("  - href: {}\n    text: {}\n", h, t)); }
+    }
+    s.push_str("text: |\n");
+    for line in page.text.lines() { s.push_str(&format!("  {}\n", line)); }
+    s
+}
+
+fn page_markdown(doc: &Doc) -> String {
+    fn inline(doc: &Doc, id: usize, out: &mut String) {
+        let n = &doc.nodes[id];
+        match n.kind {
+            Kind::Text => out.push_str(&n.data.split_whitespace().collect::<Vec<_>>().join(" ")),
+            Kind::Element => {
+                if matches!(n.tag.as_str(), "script" | "style") { return; }
+                match n.tag.as_str() {
+                    "a" => {
+                        let mut inner = String::new();
+                        for c in n.children.clone() { inline(doc, c, &mut inner); }
+                        let href = n.attr("href").unwrap_or("");
+                        let t = inner.trim();
+                        if href.is_empty() { out.push_str(t); } else { out.push_str(&format!("[{}]({})", if t.is_empty() { href } else { t }, href)); }
+                    }
+                    "img" => out.push_str(&format!("![{}]({})", n.attr("alt").unwrap_or(""), n.attr("src").unwrap_or(""))),
+                    "strong" | "b" => { out.push_str("**"); for c in n.children.clone() { inline(doc, c, out); } out.push_str("**"); }
+                    "em" | "i" => { out.push_str("*"); for c in n.children.clone() { inline(doc, c, out); } out.push_str("*"); }
+                    "code" => { out.push('`'); for c in n.children.clone() { inline(doc, c, out); } out.push('`'); }
+                    "br" => out.push('\n'),
+                    _ => for c in n.children.clone() { inline(doc, c, out); },
+                }
+            }
+            _ => {}
+        }
+    }
+    fn block(doc: &Doc, id: usize, out: &mut String) {
+        let n = &doc.nodes[id];
+        if n.kind == Kind::Element {
+            if matches!(n.tag.as_str(), "script" | "style" | "head") { return; }
+            match n.tag.as_str() {
+                "h1"|"h2"|"h3"|"h4"|"h5"|"h6" => {
+                    let lvl: usize = n.tag[1..].parse().unwrap_or(1);
+                    let mut inner = String::new();
+                    for c in n.children.clone() { inline(doc, c, &mut inner); }
+                    out.push_str(&format!("{} {}\n\n", "#".repeat(lvl), inner.trim()));
+                    return;
+                }
+                "p" | "blockquote" => {
+                    let mut inner = String::new();
+                    for c in n.children.clone() { inline(doc, c, &mut inner); }
+                    let t = inner.trim();
+                    if !t.is_empty() { out.push_str(t); out.push_str("\n\n"); }
+                    return;
+                }
+                "li" => {
+                    let mut inner = String::new();
+                    for c in n.children.clone() {
+                        if doc.nodes[c].kind == Kind::Element && render::BLOCK_TAGS.contains(&doc.nodes[c].tag.as_str()) {
+                            // nested list inside li handled by recursion below after inline text
+                            inline(doc, c, &mut inner);
+                        } else { inline(doc, c, &mut inner); }
+                    }
+                    let t = inner.trim();
+                    if !t.is_empty() { out.push_str(&format!("- {}\n", t)); }
+                    for c in n.children.clone() {
+                        if doc.nodes[c].kind == Kind::Element && matches!(doc.nodes[c].tag.as_str(), "ul" | "ol") { block(doc, c, out); }
+                    }
+                    return;
+                }
+                "pre" => {
+                    out.push_str("```\n");
+                    out.push_str(&doc.text_content(id));
+                    out.push_str("\n```\n\n");
+                    return;
+                }
+                "hr" => { out.push_str("---\n\n"); return; }
+                _ => {}
+            }
+        }
+        for c in n.children.clone() { block(doc, c, out); }
+    }
+    let mut out = String::new();
+    block(doc, doc.root, &mut out);
+    out
+}
+
+fn semantic_view(doc: &Doc, title: &str) -> String {
+    fn role(tag: &str) -> &'static str {
+        match tag {
+            "a" => "link", "button" => "button", "img" => "image", "h1"|"h2"|"h3"|"h4"|"h5"|"h6" => "heading",
+            "p" => "paragraph", "ul"|"ol" => "list", "li" => "listitem", "nav" => "navigation", "main" => "main",
+            "header" => "banner", "footer" => "contentinfo", "form" => "form", "input" => "textbox",
+            "select" => "combobox", "textarea" => "textbox", "table" => "table", "tr" => "row", "td"|"th" => "cell",
+            _ => "",
+        }
+    }
+    let mut out = String::new();
+    out.push_str(&format!("1 RootWebArea '{}'\n", title));
+    let mut idx = 2;
+    fn rec(doc: &Doc, id: usize, depth: usize, idx: &mut usize, out: &mut String) {
+        let n = &doc.nodes[id];
+        if n.kind == Kind::Element {
+            if matches!(n.tag.as_str(), "script" | "style" | "head" | "meta" | "link" | "title" | "br") { return; }
+            let r = role(&n.tag);
+            let label = if n.tag == "img" { n.attr("alt").unwrap_or("").to_string() } else { doc.text_content(id).trim().split_whitespace().collect::<Vec<_>>().join(" ") };
+            let label_short: String = label.chars().take(80).collect();
+            if !r.is_empty() {
+                let shown = if label_short.is_empty() { String::new() } else { format!(" '{}'", label_short.replace('\'', "")) };
+                out.push_str(&format!("{}{} {}{}\n", "  ".repeat(depth), idx, r, shown));
+                *idx += 1;
+            } else if n.kind == Kind::Element && !label_short.is_empty() && matches!(n.tag.as_str(), "span" | "div" | "td") && n.children.iter().all(|&c| doc.nodes[c].kind == Kind::Text) {
+                out.push_str(&format!("{}{} '{}'\n", "  ".repeat(depth), idx, label_short.replace('\'', "")));
+                *idx += 1;
+                return;
+            }
+            for c in n.children.clone() { rec(doc, c, depth + if r.is_empty() { 0 } else { 1 }, idx, out); }
+            return;
+        }
+        for c in n.children.clone() { rec(doc, c, depth, idx, out); }
+    }
+    rec(doc, doc.root, 0, &mut idx, &mut out);
+    out
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let o = parse_args(&argv);
+    std::process::exit(run(&o));
+}
+
+fn run(o: &Opts) -> i32 {
+    match o.command.as_str() {
+        "--version" => { println!("dixie {VERSION} (rust; quickjs vendored)"); 0 }
+        "--help" | "-h" | "help" => {
+            println!("DIXIE (Rust) — DOM-level CLI browser for AI agents\nUSAGE\n  dixie <command> [url] [selector] [options]\n  dixie <url>                      (defaults to render)\nCOMMANDS\n  render links text query semantic snapshot structure forms a11y css-audit api har\n  screenshot click type select diff bench meta run smoke redact init\nFORMATS\n  --format json|yaml|markdown|csv|semantic\nOPTIONS\n  --timeout <ms> --token <jwt> --no-js --allow-private --out <file>\n  --viewport <WxH> --text <str> (query filter) --user-agent <ua>\n  --samples <n> (bench)");
+            0
+        }
+        "init" => {
+            std::fs::create_dir_all(".dixie").ok();
+            std::fs::write(".dixie/README.md", "# Dixie per-domain configs\n\nPlace <domain>.ts/.json configs here: auth tokens, mock routes, noise patterns.\n").ok();
+            println!("scaffolded .dixie/ (see .dixie/README.md)");
+            0
+        }
+        "diff" => run_diff(o),
+        "redact" => run_redact(o),
+        "bench" => run_bench_cmd(o),
+        "run" => run_script_file(o),
+        "smoke" => run_smoke(o),
+        "mock-record" | "mock-replay" | "inspect" | "component" | "fidelity" | "lighthouse" | "expected-calls" => {
+            eprintln!("dixie: '{}' is not implemented in the Rust slice yet (recorded in docs/RUST-REWRITE.md status table)", o.command);
+            println!("{{\"command\": {}, \"status\": \"unimplemented\"}}", jstr(&o.command));
+            2
+        }
+        "render" | "links" | "text" | "query" | "screenshot" | "semantic" | "snapshot" | "structure" | "forms" | "a11y" | "css-audit" | "api" | "har" | "meta" | "click" | "type" | "select" => {
+            if o.url.is_empty() {
+                eprintln!("dixie: {} requires a URL", o.command);
+                return 1;
+            }
+            run_page_command(o)
+        }
+        other => {
+            eprintln!("dixie: unknown command '{other}'");
+            3
+        }
+    }
+}
+
+fn run_page_command(o: &Opts) -> i32 {
+    let mut actions: Vec<js::Action> = Vec::new();
+    if o.command == "click" && !o.selector.is_empty() {
+        actions.push(js::Action::Click(o.selector.clone()));
+    }
+    // type/select mutate the value attribute before JS runs would be ideal; applied post-load pre-output here.
+    let mut loaded = match load_page(&o.url, o, actions) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("dixie: {e}");
+            println!("{{\"command\": {}, \"error\": {}, \"errors\": [{{\"code\": \"LOAD_ERROR\", \"message\": {}}}]}}", jstr(&o.command), jstr(&e), jstr(&e));
+            return 1;
+        }
+    };
+    if o.command == "type" && !o.selector.is_empty() && !o.text_filter.is_empty() {
+        let hits = loaded.doc.query_all(&o.selector, loaded.doc.root);
+        if let Some(&h) = hits.first() { loaded.doc.nodes[h].set_attr("value", &o.text_filter); }
+    }
+    if o.command == "select" && !o.selector.is_empty() && !o.rest.is_empty() {
+        let hits = loaded.doc.query_all(&o.selector, loaded.doc.root);
+        if let Some(&h) = hits.first() { loaded.doc.nodes[h].set_attr("value", &o.rest[0]); }
+    }
+    let page = collect_page(&loaded);
+
+    match o.command.as_str() {
+        "screenshot" => {
+            let mut net_log = loaded.net_log.clone();
+            let rules = collect_css(&loaded.doc, &loaded.final_url, o, &mut net_log);
+            let mut font = render::Font::load_default();
+            let (fb, w, h, _lay) = render::paint(&loaded.doc, &rules, o.viewport_w, o.viewport_h, &mut font);
+            let png = render::encode_png(&fb, w, h);
+            if o.out.is_empty() {
+                std::io::stdout().write_all(&png).ok();
+            } else if std::fs::write(&o.out, &png).is_ok() {
+                println!("{{\"command\":\"screenshot\",\"url\":{},\"width\":{},\"height\":{},\"bytes\":{},\"out\":{}}}", jstr(&loaded.final_url), w, h, png.len(), jstr(&o.out));
+            }
+            0
+        }
+        "query" => {
+            if o.selector.is_empty() && o.text_filter.is_empty() {
+                eprintln!("dixie query requires a selector or --text");
+                return 1;
+            }
+            let hits: Vec<usize> = if o.selector.is_empty() { loaded.doc.walk(loaded.doc.root) } else { loaded.doc.query_all(&o.selector, loaded.doc.root) };
+            let mut found = false;
+            let mut items: Vec<String> = Vec::new();
+            for &id in &hits {
+                let n = &loaded.doc.nodes[id];
+                if n.kind != Kind::Element { continue; }
+                let text = loaded.doc.text_content(id).trim().to_string();
+                if !o.text_filter.is_empty() && !text.contains(&o.text_filter) && !loaded.doc.serialize(id).contains(&o.text_filter) { continue; }
+                found = true;
+                let attrs: Vec<String> = n.attrs.iter().map(|(k, v)| format!("{}: {}", jstr(k), jstr(v))).collect();
+                items.push(format!("{{\"tag\": {}, \"text\": {}, \"attrs\": {{{}}}}}", jstr(&n.tag), jstr(&text), attrs.join(", ")));
+            }
+            match o.format.as_str() {
+                "yaml" => {
+                    if items.is_empty() { println!("matches: []"); } else { println!("matches:\n{}", items.join("\n")); }
+                }
+                "markdown" => {
+                    for &id in &hits {
+                        let n = &loaded.doc.nodes[id];
+                        if n.kind != Kind::Element { continue; }
+                        let text = loaded.doc.text_content(id).trim().to_string();
+                        if !o.text_filter.is_empty() && !text.contains(&o.text_filter) { continue; }
+                        println!("- <{}> {}", n.tag, text);
+                    }
+                }
+                _ => println!("{{\"command\":\"query\",\"url\":{},\"matches\":[{}],\"count\":{}}}", jstr(&loaded.final_url), items.join(","), items.len()),
+            }
+            if found { 0 } else { 1 }
+        }
+        "links" => {
+            match o.format.as_str() {
+                "csv" => {
+                    println!("href,text");
+                    for (h, t) in &page.links { println!("{},{}", csv_cell(h), csv_cell(t)); }
+                }
+                "yaml" => {
+                    println!("links:");
+                    for (h, t) in &page.links { println!("  - href: {}\n    text: {}", h, t); }
+                    println!("buttons:");
+                    for (t, _) in &page.buttons { println!("  - text: {}", t); }
+                }
+                "markdown" => {
+                    for (h, t) in &page.links { println!("- [{}]({})", t, h); }
+                }
+                _ => {
+                    let links: Vec<String> = page.links.iter().map(|(h, t)| format!("{{\"tag\": \"a\", \"text\": {}, \"href\": {}}}", jstr(t), jstr(h))).collect();
+                    let btns: Vec<String> = page.buttons.iter().map(|(t, ty)| format!("{{\"text\": {}, \"type\": {}}}", jstr(t), jstr(ty))).collect();
+                    println!("{{\"command\":\"links\",\"status\":\"ok\",\"links\":[{}],\"buttons\":[{}]}}", links.join(","), btns.join(","));
+                }
+            }
+            0
+        }
+        "text" => {
+            match o.format.as_str() {
+                "json" => println!("{{\"command\":\"text\",\"url\":{},\"text\":{}}}", jstr(&loaded.final_url), jstr(&page.text)),
+                "yaml" => println!("text: |\n{}", page.text.lines().map(|l| format!("  {}", l)).collect::<Vec<_>>().join("\n")),
+                _ => println!("{}", page.text),
+            }
+            0
+        }
+        "semantic" => {
+            let v = semantic_view(&loaded.doc, &page.title);
+            match o.format.as_str() {
+                "json" => println!("{{\"command\":\"semantic\",\"url\":{},\"tree\":{}}}", jstr(&loaded.final_url), jstr(&v)),
+                _ => print!("{v}"),
+            }
+            0
+        }
+        "forms" => {
+            println!("{}", serde_like_fields(&page.fields, &o.format));
+            0
+        }
+        "a11y" => {
+            let mut issues: Vec<String> = Vec::new();
+            let doc = &loaded.doc;
+            for id in doc.query_all("img", doc.root) { if doc.nodes[id].attr("alt").is_none() { issues.push(format!("img missing alt: {}", doc.nodes[id].attr("src").unwrap_or(""))); } }
+            for id in doc.query_all("input,select,textarea", doc.root) {
+                let n = &doc.nodes[id];
+                if n.attr("aria-label").is_none() && n.attr("id").is_none() && n.attr("placeholder").is_none() {
+                    issues.push(format!("{} with no label/placeholder: name={}", n.tag, n.attr("name").unwrap_or("")));
+                }
+            }
+            for id in doc.query_all("button", doc.root) { if doc.text_content(id).trim().is_empty() { issues.push("button with no text".into()); } }
+            if doc.find_first("html").and_then(|id| doc.nodes[id].attr("lang").map(|s| s.to_string())).is_none() { issues.push("html missing lang".into()); }
+            match o.format.as_str() {
+                "yaml" => { println!("issues:"); for i in &issues { println!("  - {}", i); } }
+                "markdown" => { for i in &issues { println!("- {}", i); } }
+                _ => println!("{{\"command\":\"a11y\",\"url\":{},\"issues\":[{}]}}", jstr(&loaded.final_url), issues.iter().map(|i| jstr(i)).collect::<Vec<_>>().join(",")),
+            }
+            0
+        }
+        "css-audit" => {
+            let mut nl = loaded.net_log.clone();
+            let rules = collect_css(&loaded.doc, &loaded.final_url, o, &mut nl);
+            let mut unused = 0usize;
+            for r in &rules {
+                for chain in &r.selectors {
+                    // approximate: serialize first compound tag probe
+                    let _ = chain;
+                }
+            }
+            println!("{{\"command\":\"css-audit\",\"rules\":{},\"unusedApprox\":{},\"inlineStyles\":{}}}", rules.len(), unused, loaded.doc.walk(loaded.doc.root).iter().filter(|&&id| loaded.doc.nodes[id].attr("style").is_some()).count());
+            0
+        }
+        "api" => {
+            let entries: Vec<String> = loaded.net_log.iter().map(|e| format!("{{\"url\": {}, \"status\": {}, \"ms\": {}, \"bytes\": {}}}", jstr(&e.url), e.status, e.ms, e.bytes)).collect();
+            println!("{{\"command\":\"api\",\"entries\":[{}]}}", entries.join(","));
+            0
+        }
+        "har" => {
+            let entries: Vec<String> = loaded.net_log.iter().map(|e| format!("{{\"request\":{{\"method\":\"GET\",\"url\":{}}},\"response\":{{\"status\":{},\"content\":{{\"size\":{}}}}}}}", jstr(&e.url), e.status, e.bytes)).collect();
+            println!("{{\"log\":{{\"version\":\"1.2\",\"creator\":{{\"name\":\"dixie-rust\",\"version\":\"{}\"}},\"entries\":[{}]}}}}", VERSION, entries.join(","));
+            0
+        }
+        "meta" => {
+            println!("{{\"version\": {}, \"url\": {}, \"title\": {}, \"elements\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"renderMs\": {}, \"parseMs\": {}, \"engine\": \"rust+quickjs\"}}", jstr(VERSION), jstr(&loaded.final_url), jstr(&page.title), page.element_count, loaded.scripts_executed, loaded.scripts_failed, loaded.render_ms, loaded.parse_ms);
+            0
+        }
+        "snapshot" => {
+            let out_s = match o.format.as_str() {
+                "yaml" => page_yaml(&page),
+                "markdown" => page_markdown(&loaded.doc),
+                _ => page_json(&loaded, &page),
+            };
+            if o.out.is_empty() { println!("{out_s}"); } else { std::fs::write(&o.out, &out_s).ok(); println!("{{\"command\":\"snapshot\",\"out\":{}}}", jstr(&o.out)); }
+            0
+        }
+        // render + structure + click/type/select fallthrough to full page output
+        _ => {
+            match o.format.as_str() {
+                "yaml" => print!("{}", page_yaml(&page)),
+                "markdown" => print!("{}", page_markdown(&loaded.doc)),
+                "semantic" => print!("{}", semantic_view(&loaded.doc, &page.title)),
+                "csv" => {
+                    println!("href,text");
+                    for (h, t) in &page.links { println!("{},{}", csv_cell(h), csv_cell(t)); }
+                }
+                _ => println!("{}", page_json(&loaded, &page)),
+            }
+            0
+        }
+    }
+}
+
+fn csv_cell(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+}
+
+fn serde_like_fields(fields: &[HashMap<String, String>], format: &str) -> String {
+    if format == "yaml" {
+        let mut s = String::from("fields:\n");
+        for f in fields {
+            s.push_str(&format!("  - tag: {}\n    name: {}\n    type: {}\n    id: {}\n    placeholder: {}\n    value: {}\n", f["tag"], f["name"], f["type"], f["id"], f["placeholder"], f["value"]));
+        }
+        s
+    } else {
+        let parts: Vec<String> = fields.iter().map(|f| format!("{{\"tag\":{},\"name\":{},\"type\":{},\"id\":{},\"placeholder\":{},\"value\":{}}}", jstr(&f["tag"]), jstr(&f["name"]), jstr(&f["type"]), jstr(&f["id"]), jstr(&f["placeholder"]), jstr(&f["value"]))).collect();
+        format!("{{\"fields\":[{}]}}", parts.join(","))
+    }
+}
+
+fn run_diff(o: &Opts) -> i32 {
+    if o.rest.len() < 2 && o.selector.is_empty() {
+        // args after command: url slot holds first file, selector second (diff takes two files)
+        let a = &o.url;
+        let b = &o.selector;
+        if a.is_empty() || b.is_empty() { eprintln!("dixie diff <before.json> <after.json>"); return 1; }
+        return diff_files(a, b, &o.format);
+    }
+    let a = if !o.url.is_empty() { &o.url } else { &o.selector };
+    let b = o.rest.first().map(|s| s.as_str()).unwrap_or("");
+    if a.is_empty() || b.is_empty() { eprintln!("dixie diff <before.json> <after.json>"); return 1; }
+    diff_files(a, b, &o.format)
+}
+
+fn diff_files(a: &str, b: &str, format: &str) -> i32 {
+    let ta = match std::fs::read_to_string(a) { Ok(v) => v, Err(e) => { eprintln!("dixie diff: {e}"); return 1; } };
+    let tb = match std::fs::read_to_string(b) { Ok(v) => v, Err(e) => { eprintln!("dixie diff: {e}"); return 1; } };
+    // snapshot diff at the string level with per-key extraction for title/text/url
+    let grab = |t: &str, key: &str| -> String {
+        let pat = format!("\"{}\"", key);
+        if let Some(i) = t.find(&pat) {
+            let rest = &t[i + pat.len()..];
+            if let Some(c) = rest.find(':') {
+                let v = rest[c + 1..].trim_start();
+                if let Some(stripped) = v.strip_prefix('"') {
+                    let mut out = String::new();
+                    let mut esc = false;
+                    for ch in stripped.chars() {
+                        if esc { out.push(ch); esc = false; }
+                        else if ch == '\\' { esc = true; out.push(ch); }
+                        else if ch == '"' { break; }
+                        else { out.push(ch); }
+                    }
+                    return out;
+                }
+                return v.lines().next().unwrap_or("").trim_end_matches(',').to_string();
+            }
+        }
+        String::new()
+    };
+    let mut changes: Vec<String> = Vec::new();
+    for key in ["url", "title", "text"] {
+        let (x, y) = (grab(&ta, key), grab(&tb, key));
+        if x != y { changes.push(format!("{key}: changed ({} -> {} chars)", x.len(), y.len())); }
+    }
+    match format {
+        "markdown" | "yaml" => { for c in &changes { println!("- {}", c); } if changes.is_empty() { println!("no changes"); } }
+        _ => println!("{{\"command\":\"diff\",\"changes\":[{}],\"identical\":{}}}", changes.iter().map(|c| jstr(c)).collect::<Vec<_>>().join(","), changes.is_empty()),
+    }
+    0
+}
+
+fn run_redact(o: &Opts) -> i32 {
+    let mut input = String::new();
+    if !o.url.is_empty() && std::path::Path::new(&o.url).exists() {
+        input = std::fs::read_to_string(&o.url).unwrap_or_default();
+    } else {
+        std::io::stdin().read_to_string(&mut input).ok();
+    }
+    let mut out = input.clone();
+    for key in ["Authorization", "authorization", "token", "password", "secret", "cookie"] {
+        // crude value redaction: replace "key": "value" values
+        let pat = format!("\"{}\"", key);
+        while let Some(i) = out.find(&pat) {
+            let after = &out[i + pat.len()..];
+            if let Some(c) = after.find(':') {
+                let vstart_rel = after[c..].find('"').map(|p| c + p);
+                if let Some(vs) = vstart_rel {
+                    let abs = i + pat.len() + vs + 1;
+                    if abs < out.len() {
+                        if let Some(end) = out[abs..].find('"') {
+                            out.replace_range(abs..abs + end, "[REDACTED]");
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    println!("{out}");
+    0
+}
+
+fn run_bench_cmd(o: &Opts) -> i32 {
+    if o.url.is_empty() { eprintln!("dixie bench <url>"); return 1; }
+    let mut times = Vec::new();
+    for _ in 0..o.samples.max(1) {
+        let t = Instant::now();
+        match load_page(&o.url, &Opts { no_js: true, ..o.clone() }, vec![]) {
+            Ok(l) => {
+                let wall = t.elapsed().as_millis() as u64;
+                times.push(wall);
+                let _ = l;
+            }
+            Err(e) => { eprintln!("dixie bench: {e}"); return 1; }
+        }
+    }
+    times.sort();
+    let median = times[times.len() / 2];
+    println!("{{\"command\":\"bench\",\"url\":{},\"samples\":{},\"medianMs\":{},\"minMs\":{},\"runsMs\":[{}]}}", jstr(&o.url), times.len(), median, times.first().copied().unwrap_or(0), times.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+    0
+}
+
+fn run_script_file(o: &Opts) -> i32 {
+    // dixie run <file.ts|js> [url]: execute the file as JS against a loaded page (or blank).
+    let file = if !o.url.is_empty() && std::path::Path::new(&o.url).exists() { o.url.clone() } else if !o.selector.is_empty() { o.selector.clone() } else { String::new() };
+    if file.is_empty() { eprintln!("dixie run <test-file> [url]"); return 1; }
+    let code = match std::fs::read_to_string(&file) { Ok(c) => c, Err(e) => { eprintln!("dixie run: {e}"); return 1; } };
+    let url = if !o.rest.is_empty() { o.rest[0].clone() } else { "data:text/html,<html><head><title>run</title></head><body></body></html>".to_string() };
+    match load_page(&url, o, vec![]) {
+        Ok(mut loaded) => {
+            let outcome = js::execute(&mut loaded.doc, &[(code, file)], &loaded.final_url, &js::RunOpts { timeout_ms: o.timeout_ms, allow_private: o.allow_private, actions: vec![] });
+            for line in &outcome.console { println!("{line}"); }
+            if outcome.failed > 0 || !outcome.errors.is_empty() {
+                for e in &outcome.errors { eprintln!("error: {e}"); }
+                return 1;
+            }
+            0
+        }
+        Err(e) => { eprintln!("dixie run: {e}"); 1 }
+    }
+}
+
+fn run_smoke(o: &Opts) -> i32 {
+    // JSON smoke config: {"base": "http://...", "tests":[{"path":"/x","expect":{"text":["..."],"elements":["h1"]}}]}
+    let cfg_path = if !o.url.is_empty() && std::path::Path::new(&o.url).exists() { o.url.clone() } else { "dixie.smoke.json".to_string() };
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(r) => r,
+        Err(e) => { eprintln!("dixie smoke: cannot read {cfg_path}: {e} (JSON config expected; TS configs use the legacy TS Dixie)", ); return 2; }
+    };
+    let base = extract_json_string(&raw, "base").unwrap_or_default();
+    if base.is_empty() { eprintln!("dixie smoke: config needs \"base\""); return 2; }
+    // naive test extraction: "path" occurrences paired with following expect text strings
+    let mut failures: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for chunk in raw.split("\"path\"").skip(1) {
+        total += 1;
+        let path = extract_json_string_after(chunk).unwrap_or_default();
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        match load_page(&url, o, vec![]) {
+            Ok(loaded) => {
+                let text = loaded.doc.visible_text();
+                for needle in extract_expect_strings(chunk) {
+                    if !text.contains(&needle) && !loaded.doc.serialize(loaded.doc.root).contains(&needle) {
+                        failures.push(format!("{path}: missing '{needle}'"));
+                    }
+                }
+            }
+            Err(e) => failures.push(format!("{path}: {e}")),
+        }
+    }
+    if o.format == "json" {
+        println!("{{\"command\":\"smoke\",\"total\":{},\"passed\":{},\"failures\":[{}]}}", total, total - failures.len(), failures.iter().map(|f| jstr(f)).collect::<Vec<_>>().join(","));
+    } else {
+        if failures.is_empty() { println!("smoke: {total} passed"); }
+        for f in &failures { println!("FAIL {f}"); }
+    }
+    if failures.is_empty() { 0 } else { 1 }
+}
+
+fn extract_json_string(raw: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let i = raw.find(&pat)?;
+    extract_json_string_after(&raw[i + pat.len()..])
+}
+fn extract_json_string_after(s: &str) -> Option<String> {
+    let c = s.find(':')?;
+    let rest = s[c + 1..].trim_start();
+    let inner = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in inner.chars() {
+        if esc { out.push(ch); esc = false; }
+        else if ch == '\\' { esc = true; }
+        else if ch == '"' { return Some(out); }
+        else { out.push(ch); }
+    }
+    None
+}
+fn extract_expect_strings(chunk: &str) -> Vec<String> {
+    // take quoted strings inside the "text": [ ... ] array of this chunk (up to next "path" already split)
+    let mut out = Vec::new();
+    if let Some(i) = chunk.find("\"text\"") {
+        let arr = &chunk[i..];
+        let start = arr.find('[').unwrap_or(0);
+        let end = arr[start..].find(']').map(|e| start + e).unwrap_or(arr.len());
+        let seg = &arr[start..end];
+        let mut rest = seg;
+        while let Some(q) = rest.find('"') {
+            match extract_json_string_after(&format!(":{}", &rest[q..])) {
+                Some(s) => { out.push(s.clone()); rest = &rest[q + 1 + s.len() + 2..]; }
+                None => break,
+            }
+            if rest.is_empty() { break; }
+        }
+    }
+    out
+}

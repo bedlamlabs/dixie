@@ -1,0 +1,17 @@
+[package]
+name = "dixie"
+version = "1.0.0"
+edition = "2021"
+description = "DOM-level CLI browser for AI agents: own parser/DOM/CSS/layout/paint, vendored QuickJS, one static binary"
+license = "MIT"
+build = "build.rs"
+
+[[bin]]
+name = "dixie"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
