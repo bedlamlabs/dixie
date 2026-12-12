@@ -12,30 +12,80 @@ jobs:
   release:
     name: Build and publish ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             platform: macos-arm64
+            target: aarch64-apple-darwin
+            binary_path: target/aarch64-apple-darwin/release/dixie
+            run_tests: true
+          - os: macos-latest
+            platform: macos-x86_64
+            target: x86_64-apple-darwin
+            binary_path: target/x86_64-apple-darwin/release/dixie
+            # Cross-built on Apple Silicon; running the x86_64 test binaries
+            # under Rosetta is not part of the release gate.
+            run_tests: false
           - os: ubuntu-latest
             platform: linux-x64
+            target: x86_64-unknown-linux-musl
+            docker_arch: amd64
+            binary_path: target/release/dixie
+            run_tests: true
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            docker_arch: arm64
+            binary_path: target/release/dixie
+            run_tests: true
     steps:
       - uses: actions/checkout@v4
-      - name: Install OpenSSL
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
-      - name: Cargo test
-        run: cargo test
-      - name: Cargo build (release)
-        run: cargo build --release
+
+      # Linux: musl-static build inside rust:alpine so the binary is
+      # self-contained (no glibc/libssl version ceiling) and runs in slim
+      # containers (Scout child-worker images). DIXIE_STATIC_LINKS=1 makes
+      # build.rs link libssl/libcrypto/libz statically (see build.rs).
+      - name: Build Linux musl binary in Docker
+        if: matrix.docker_arch
+        run: |
+          docker run --rm --platform linux/${{ matrix.docker_arch }} \
+            -v "$PWD":/src -w /src -e DIXIE_STATIC_LINKS=1 rust:alpine sh -c '
+              apk add --no-cache gcc g++ make perl openssl-dev zlib-dev musl-dev binutils &&
+              cargo test &&
+              cargo build --release &&
+              file target/release/dixie &&
+              ./target/release/dixie --version &&
+              ./target/release/dixie render https://example.com --format json --timeout 15000 | head -c 200; echo
+            '
+
+      - name: Install Rust target (macOS)
+        if: ${{ !matrix.docker_arch }}
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Cargo test (macOS)
+        if: ${{ !matrix.docker_arch && matrix.run_tests }}
+        run: cargo test --target ${{ matrix.target }}
+
+      - name: Cargo build (release, macOS)
+        if: ${{ !matrix.docker_arch }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Smoke (macOS)
+        if: ${{ !matrix.docker_arch }}
+        run: |
+          ./${{ matrix.binary_path }} --version
+          ./${{ matrix.binary_path }} render https://example.com --format json --timeout 15000 | head -c 200; echo
+
       - name: Package binary
         run: |
           mkdir -p dist-release
-          cp target/release/dixie dist-release/dixie-${{ matrix.platform }}
+          cp ${{ matrix.binary_path }} dist-release/dixie-${{ matrix.platform }}
           tar -czf dixie-${{ matrix.platform }}.tar.gz -C dist-release dixie-${{ matrix.platform }}
           shasum -a 256 dixie-${{ matrix.platform }}.tar.gz > dixie-${{ matrix.platform }}.tar.gz.sha256 || sha256sum dixie-${{ matrix.platform }}.tar.gz > dixie-${{ matrix.platform }}.tar.gz.sha256
+
       - name: Upload to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         env:

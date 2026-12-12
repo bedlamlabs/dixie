@@ -77,9 +77,16 @@ fn main() {
             break;
         }
     }
+    // DIXIE_STATIC_LINKS=1 (musl release builds): link the .a archives so the
+    // binary is self-contained and runs in slim containers without libssl.
+    let link_kind = if env::var("DIXIE_STATIC_LINKS").ok().as_deref() == Some("1") {
+        "static"
+    } else {
+        "dylib"
+    };
     if found_ssl {
-        println!("cargo:rustc-link-lib=dylib=ssl");
-        println!("cargo:rustc-link-lib=dylib=crypto");
+        println!("cargo:rustc-link-lib={link_kind}=ssl");
+        println!("cargo:rustc-link-lib={link_kind}=crypto");
         println!("cargo:rustc-cfg=has_openssl");
     }
     let mut found_z = false;
@@ -95,7 +102,7 @@ fn main() {
         }
     }
     if found_z {
-        println!("cargo:rustc-link-lib=dylib=z");
+        println!("cargo:rustc-link-lib={link_kind}=z");
         println!("cargo:rustc-cfg=has_zlib");
     }
 }

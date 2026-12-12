@@ -39,6 +39,37 @@ jobs:
           node bin/dixie.cjs --version
           node bin/dixie.cjs https://example.com markdown --timeout 15000 | head -3
 
+  # Release binaries for Linux are musl-static (see release.yml); exercise
+  # that exact build here so a release-workflow break fails before a tag.
+  rust-musl:
+    name: Rust musl (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            docker_arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            docker_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build + test + smoke in rust:alpine (musl)
+        run: |
+          docker run --rm --platform linux/${{ matrix.docker_arch }} \
+            -v "$PWD":/src -w /src -e DIXIE_STATIC_LINKS=1 rust:alpine sh -c '
+              apk add --no-cache gcc g++ make perl openssl-dev zlib-dev musl-dev binutils &&
+              cargo test &&
+              cargo build --release &&
+              file target/release/dixie &&
+              ./target/release/dixie --version &&
+              ./target/release/dixie render https://example.com --format json --timeout 15000 | head -c 200; echo &&
+              ./target/release/dixie links https://example.com --format json --no-js --timeout 15000 | head -c 200; echo
+            '
+
   node:
     name: Node (library build + tests)
     runs-on: ubuntu-latest
