@@ -58,9 +58,9 @@ jobs:
               curl -fsSL https://www.openssl.org/source/openssl-3.5.0.tar.gz | tar xz &&
               cd openssl-3.5.0 &&
               case "$(uname -m)" in x86_64) OSSL_TARGET=linux-x86_64;; aarch64) OSSL_TARGET=linux-aarch64;; *) echo "unknown arch $(uname -m)"; exit 1;; esac &&
-              ./Configure "$OSSL_TARGET" no-shared no-dynlink --prefix=/usr/local/ssl-static &&
+              ./Configure "$OSSL_TARGET" no-shared --prefix=/usr/local/ssl-static &&
               make -j"$(nproc)" build_sw && make install_sw &&
-              cd /tmp/deps && curl -fsSL -o zlib.tar.gz https://zlib.net/zlib-1.3.1.tar.gz && tar xz -f zlib.tar.gz &&
+              cd /tmp/deps && curl -fsSL -o zlib.tar.gz https://zlib.net/fossils/zlib-1.3.1.tar.gz && tar xz -f zlib.tar.gz &&
               cd zlib-1.3.1 && ./configure --static --prefix=/usr/local/ssl-static &&
               make -j"$(nproc)" && make install &&
               cd /src &&
