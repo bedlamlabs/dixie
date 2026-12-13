@@ -63,8 +63,13 @@ typedef uint32_t JSAtom;
 #if !defined(JS_PTR64)
 #define JS_NAN_BOXING
 #define JS_NAN_BOX_TAG_SHIFT 32
-#elif defined(__x86_64__) || (defined(__aarch64__) && defined(__APPLE__)) || defined(__riscv)
-/* we assume pointers fit on 47 bits */
+#elif defined(__x86_64__) || defined(__aarch64__) || defined(__riscv)
+/* Dixie local patch: Linux aarch64 included. src/js.rs declares JSValue
+   as u64 and assumes NaN-boxing on every 64-bit target; without this the
+   C side uses a 16-byte struct JSValue and every FFI call corrupts memory
+   (SIGSEGV in js::tests on Linux arm64, glibc and musl alike). We assume
+   pointers fit on 47 bits — true for user space on default 48-bit VA
+   kernels, and already relied on for __APPLE__ aarch64. */
 #define JS_NAN_BOXING
 #define JS_NAN_BOX_TAG_SHIFT 47
 #endif
