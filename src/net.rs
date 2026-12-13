@@ -1013,6 +1013,7 @@ extern "C" {
     fn SSL_CTX_new(method: *const c_void) -> *mut c_void;
     fn SSL_CTX_set_default_verify_paths(ctx: *mut c_void) -> c_int;
     fn SSL_CTX_load_verify_locations(ctx: *mut c_void, cafile: *const c_char, capath: *const c_char) -> c_int;
+    fn OPENSSL_init_ssl(opts: u64, settings: *const c_void) -> c_int;
     fn SSL_CTX_set_verify(ctx: *mut c_void, mode: c_int, cb: *const c_void);
     fn SSL_new(ctx: *mut c_void) -> *mut c_void;
     fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
@@ -1031,38 +1032,60 @@ extern "C" {
     fn ERR_get_error() -> usize;
 }
 
+/// Return the first candidate that exists and loads successfully.
+/// Pure over its injected predicates so the no-CA-store case is testable
+/// without touching the real filesystem or a live SSL_CTX.
+#[cfg(has_openssl)]
+fn first_loadable_ca<F>(candidates: &[&str], exists: impl Fn(&str) -> bool, load: F) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    for cand in candidates {
+        if exists(cand) && load(cand) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
 /// One process-wide SSL_CTX: verify-paths loading happens once instead of
 /// per connection. SSL_CTX is thread-safe for SSL_new use. Never freed
 /// (process-lifetime object; the CLI is short-lived).
 #[cfg(has_openssl)]
 fn shared_ctx() -> *mut c_void {
     static CTX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
-        // Host openssl.cnf drift must not change behavior: a static libcrypto
-        // still reads $OPENSSLDIR/openssl.cnf, and a host config that activates
-        // an unloadable provider would break TLS differently per machine.
-        // Point OPENSSL_CONF at an empty file before first init (unless the
-        // operator set it explicitly); the default provider auto-loads.
+        // Host openssl.cnf drift must not change behavior: even a static
+        // libcrypto reads $OPENSSLDIR/openssl.cnf by default, and a host
+        // config activating an unloadable provider breaks TLS differently
+        // per machine. Suppress config loading via OPENSSL_init_ssl —
+        // never via set_var here (mutating the environment from a possibly
+        // non-main thread while others getenv is UB, and it would leak
+        // into child processes). Skipped when the operator set OPENSSL_CONF.
+        const OPENSSL_INIT_NO_LOAD_CONFIG: u64 = 0x0000_0080;
         if std::env::var_os("OPENSSL_CONF").is_none() {
-            std::env::set_var("OPENSSL_CONF", "/dev/null");
+            OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, std::ptr::null());
         }
         let ctx = SSL_CTX_new(TLS_client_method());
         if !ctx.is_null() {
-            if SSL_CTX_set_default_verify_paths(ctx) != 1 {
-                // Fallback CA bundles (Debian/Ubuntu ship the hashed dir and
-                // ca-certificates.crt; Alpine/macOS ship cert.pem). Never fall
-                // back to skipping verification — warn loud and let the
-                // handshake fail with SSL_VERIFY_PEER still set.
-                let mut loaded: Option<&str> = None;
-                for cand in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"] {
-                    if !std::path::Path::new(cand).exists() { continue; }
-                    match CString::new(cand) {
-                        Ok(cs) if SSL_CTX_load_verify_locations(ctx, cs.as_ptr(), std::ptr::null()) == 1 => { loaded = Some(cand); break; }
-                        _ => {}
-                    }
-                }
-                match loaded {
-                    Some(path) => eprintln!("dixie: CA store loaded from fallback {path}"),
-                    None => eprintln!("dixie: warning: no CA certificate store loaded; TLS verification will fail"),
+            SSL_CTX_set_default_verify_paths(ctx);
+            // set_default_verify_paths only registers lookup locations and
+            // returns 1 even when no CA file exists, so decide by file
+            // existence: unless the operator configured a CA source via
+            // SSL_CERT_FILE/SSL_CERT_DIR, load the first bundle that exists
+            // (additive — harmless where defaults already work). Warn only
+            // when nothing loads; verification is never skipped.
+            let operator_ca = std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some();
+            if !operator_ca {
+                let loaded = first_loadable_ca(
+                    &["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"],
+                    |p| std::path::Path::new(p).exists(),
+                    |p| match CString::new(p) {
+                        Ok(cs) => SSL_CTX_load_verify_locations(ctx, cs.as_ptr(), std::ptr::null()) == 1,
+                        Err(_) => false,
+                    },
+                );
+                if loaded.is_none() {
+                    eprintln!("dixie: warning: no CA certificate store loaded (tried /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt, /etc/ssl/cert.pem); TLS verification will fail");
                 }
             }
             SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
@@ -1601,6 +1624,29 @@ mod tests {
         let mut reader = BodyReader::new(&mut src, b"6\r\nab".to_vec());
         let body = read_body(&mut reader, 200, &headers(&[("transfer-encoding", "chunked")])).unwrap();
         assert_eq!(body, b"abcdef");
+    }
+
+    #[test]
+    fn ca_fallback_none_exist_returns_none() {
+        use std::cell::Cell;
+        let load_calls = Cell::new(0);
+        let got = first_loadable_ca(
+            &["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"],
+            |_| false,
+            |_| { load_calls.set(load_calls.get() + 1); true },
+        );
+        assert_eq!(got, None);
+        assert_eq!(load_calls.get(), 0, "load must not be attempted for missing files");
+    }
+
+    #[test]
+    fn ca_fallback_first_existing_loadable_wins() {
+        let got = first_loadable_ca(
+            &["/missing.crt", "/exists-but-broken.crt", "/exists.crt"],
+            |p| p != "/missing.crt",
+            |p| p == "/exists.crt",
+        );
+        assert_eq!(got.as_deref(), Some("/exists.crt"));
     }
 
     #[test]
