@@ -1075,9 +1075,18 @@ fn shared_ctx() -> *mut c_void {
             // (additive — harmless where defaults already work). Warn only
             // when nothing loads; verification is never skipped.
             let operator_ca = std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some();
-            if !operator_ca {
+            if operator_ca {
+                // set_default_verify_paths honors SSL_CERT_FILE/DIR, but a
+                // stale operator path (e.g. a runner image pointing at a
+                // removed Homebrew bundle) silently loads nothing. Name it.
+                if let Some(f) = std::env::var_os("SSL_CERT_FILE") {
+                    if !std::path::Path::new(&f).exists() {
+                        eprintln!("dixie: warning: SSL_CERT_FILE={} does not exist; TLS verification may fail", f.to_string_lossy());
+                    }
+                }
+            } else {
                 let loaded = first_loadable_ca(
-                    &["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"],
+                    &["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem", "/usr/local/etc/openssl@3/cert.pem"],
                     |p| std::path::Path::new(p).exists(),
                     |p| match CString::new(p) {
                         Ok(cs) => SSL_CTX_load_verify_locations(ctx, cs.as_ptr(), std::ptr::null()) == 1,
@@ -1085,7 +1094,7 @@ fn shared_ctx() -> *mut c_void {
                     },
                 );
                 if loaded.is_none() {
-                    eprintln!("dixie: warning: no CA certificate store loaded (tried /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt, /etc/ssl/cert.pem); TLS verification will fail");
+                    eprintln!("dixie: warning: no CA certificate store loaded (tried ca-certificates.crt, ca-bundle.crt, /etc/ssl/cert.pem, Homebrew openssl@3 cert.pem); TLS verification will fail");
                 }
             }
             SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER

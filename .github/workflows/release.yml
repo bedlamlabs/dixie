@@ -122,6 +122,9 @@ jobs:
         if: ${{ !matrix.docker_arch }}
         run: |
           ./${{ matrix.binary_path }} --version
+          env | grep -iE 'ssl_cert|cert_file' || true
+          ls -la /etc/ssl/cert.pem /opt/homebrew/etc/openssl@3/cert.pem 2>&1 | head -5
+          ${{ github.workspace }}/.ssl-static/bin/openssl version -a | head -5
           otool -L ./${{ matrix.binary_path }} | tee /tmp/otool.txt
           if grep -qi homebrew /tmp/otool.txt; then echo "FAIL: binary links Homebrew libraries"; exit 1; fi
           lipo -info ./${{ matrix.binary_path }} | grep -q "${{ matrix.arch }}"
