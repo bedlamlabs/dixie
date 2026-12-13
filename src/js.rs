@@ -124,11 +124,22 @@ extern "C" {
 /// Verify Rust's JSValue layout agrees with the C side on size AND
 /// encoding (a size-only check misses shift/tag mismatches). Cheap
 /// enough to assert at every runtime creation in debug builds.
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
+fn abi_values_match(a: JSValue, b: JSValue) -> bool { a == b }
+/// Struct path: C's JS_MKVAL writes only the int32 half of the union —
+/// the upper 4 bytes are unspecified (usually zero, not guaranteed), so
+/// derived full-width equality would be a flake here (and check_jsvalue_abi
+/// runs in execute() via debug_assert). Compare tag + low 32 bits.
+#[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
+fn abi_values_match(a: JSValue, b: JSValue) -> bool {
+    tag_of(a) == tag_of(b) && value_payload(a) == value_payload(b)
+}
+
 fn check_jsvalue_abi() -> bool {
     unsafe {
         std::mem::size_of::<JSValue>() == dixie_jsvalue_size
-            && dixie_js_undefined() == UNDEFINED
-            && dixie_js_mkint(-7) == new_int(-7)
+            && abi_values_match(dixie_js_undefined(), UNDEFINED)
+            && abi_values_match(dixie_js_mkint(-7), new_int(-7))
     }
 }
 fn JS_DupValue(ctx: *mut JSContext, v: JSValue) -> JSValue { unsafe { dixie_js_dup(ctx, v) } }
