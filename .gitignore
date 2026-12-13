@@ -1,4 +1,6 @@
 node_modules/
+# Native binary installed beside bin/dixie.cjs by Scout's Dixie installer (release tarball)
+bin/dixie
 dist/
 target/
 *.tsbuildinfo

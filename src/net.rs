@@ -1012,6 +1012,15 @@ extern "C" {
     fn TLS_client_method() -> *const c_void;
     fn SSL_CTX_new(method: *const c_void) -> *mut c_void;
     fn SSL_CTX_set_default_verify_paths(ctx: *mut c_void) -> c_int;
+    fn SSL_CTX_load_verify_locations(ctx: *mut c_void, cafile: *const c_char, capath: *const c_char) -> c_int;
+    fn OPENSSL_init_ssl(opts: u64, settings: *const c_void) -> c_int;
+    fn SSL_CTX_get_cert_store(ctx: *const c_void) -> *mut c_void;
+    fn BIO_new_mem_buf(buf: *const c_void, len: c_int) -> *mut c_void;
+    fn BIO_free(bio: *mut c_void) -> c_int;
+    fn PEM_read_bio_X509(bio: *mut c_void, cert: *mut *mut c_void, cb: *mut c_void, u: *mut c_void) -> *mut c_void;
+    fn X509_STORE_add_cert(store: *mut c_void, cert: *mut c_void) -> c_int;
+    fn X509_free(cert: *mut c_void);
+    fn ERR_clear_error();
     fn SSL_CTX_set_verify(ctx: *mut c_void, mode: c_int, cb: *const c_void);
     fn SSL_new(ctx: *mut c_void) -> *mut c_void;
     fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
@@ -1030,15 +1039,120 @@ extern "C" {
     fn ERR_get_error() -> usize;
 }
 
+/// Return the first candidate that exists and loads successfully.
+/// Pure over its injected predicates so the no-CA-store case is testable
+/// without touching the real filesystem or a live SSL_CTX.
+#[cfg(has_openssl)]
+/// Mozilla CA bundle (https://curl.se/ca/cacert.pem), embedded so the
+/// portable binary carries its own trust roots. System bundles are
+/// incomplete in practice: Apple's /etc/ssl/cert.pem lacks roots that
+/// real chains need (e.g. SSL.com TLS ECC Root CA 2022 behind
+/// Cloudflare-fronted sites), and a statically linked OpenSSL's
+/// compiled-in default paths may not exist on the target machine.
+/// Refresh by re-downloading from the curl.se URL above.
+const EMBEDDED_CA_BUNDLE: &[u8] = include_bytes!("../vendor/cacert.pem");
+
+/// Parse every certificate in the embedded bundle into the context
+/// store. Returns how many were added (duplicates are ignored by
+/// OpenSSL and not counted). Caller must hold a valid ctx.
+fn load_embedded_ca(ctx: *mut c_void) -> usize {
+    unsafe {
+        let store = SSL_CTX_get_cert_store(ctx);
+        if store.is_null() || EMBEDDED_CA_BUNDLE.is_empty() {
+            return 0;
+        }
+        let bio = BIO_new_mem_buf(EMBEDDED_CA_BUNDLE.as_ptr() as *const c_void, EMBEDDED_CA_BUNDLE.len() as c_int);
+        if bio.is_null() {
+            return 0;
+        }
+        let mut added = 0usize;
+        loop {
+            let cert = PEM_read_bio_X509(bio, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            if cert.is_null() {
+                break;
+            }
+            if X509_STORE_add_cert(store, cert) == 1 {
+                added += 1;
+            }
+            X509_free(cert);
+        }
+        BIO_free(bio);
+        // EOF surfaces as a queued PEM error; clear it so later TLS
+        // failures report their own error, not this expected one.
+        ERR_clear_error();
+        added
+    }
+}
+
+fn first_loadable_ca<F>(candidates: &[&str], exists: impl Fn(&str) -> bool, load: F) -> Option<String>
+where
+    F: Fn(&str) -> bool,
+{
+    for cand in candidates {
+        if exists(cand) && load(cand) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
 /// One process-wide SSL_CTX: verify-paths loading happens once instead of
 /// per connection. SSL_CTX is thread-safe for SSL_new use. Never freed
 /// (process-lifetime object; the CLI is short-lived).
 #[cfg(has_openssl)]
 fn shared_ctx() -> *mut c_void {
     static CTX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
+        // Host openssl.cnf drift must not change behavior: even a static
+        // libcrypto reads $OPENSSLDIR/openssl.cnf by default, and a host
+        // config activating an unloadable provider breaks TLS differently
+        // per machine. Suppress config loading via OPENSSL_init_ssl —
+        // never via set_var here (mutating the environment from a possibly
+        // non-main thread while others getenv is UB, and it would leak
+        // into child processes). Skipped when the operator set OPENSSL_CONF.
+        const OPENSSL_INIT_NO_LOAD_CONFIG: u64 = 0x0000_0080;
+        if std::env::var_os("OPENSSL_CONF").is_none() {
+            OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, std::ptr::null());
+        }
         let ctx = SSL_CTX_new(TLS_client_method());
         if !ctx.is_null() {
             SSL_CTX_set_default_verify_paths(ctx);
+            // set_default_verify_paths only registers lookup locations and
+            // returns 1 even when no CA file exists, so decide by file
+            // existence: unless the operator configured a CA source via
+            // SSL_CERT_FILE/SSL_CERT_DIR, load the first bundle that exists
+            // (additive — harmless where defaults already work). Warn only
+            // when nothing loads; verification is never skipped.
+            let operator_ca = std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some();
+            if operator_ca {
+                // set_default_verify_paths honors SSL_CERT_FILE/DIR, but a
+                // stale operator path (e.g. a runner image pointing at a
+                // removed Homebrew bundle) silently loads nothing. Name it.
+                if let Some(f) = std::env::var_os("SSL_CERT_FILE") {
+                    if !std::path::Path::new(&f).exists() {
+                        eprintln!("dixie: warning: SSL_CERT_FILE={} does not exist; TLS verification may fail", f.to_string_lossy());
+                    }
+                }
+            }
+            // Embedded Mozilla roots are the floor, additive to any
+            // operator/default store above: extra public roots never
+            // break a private chain, and a stale or missing system
+            // bundle must not be able to break public TLS. Only if the
+            // embedded bundle somehow yields nothing do we fall back to
+            // probing well-known system/Homebrew bundle paths.
+            let embedded_added = load_embedded_ca(ctx);
+            if embedded_added == 0 && !operator_ca {
+                let loaded = first_loadable_ca(
+                    &["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem", "/usr/local/etc/openssl@3/cert.pem"],
+                    |p| std::path::Path::new(p).exists(),
+                    |p| match CString::new(p) {
+                        Ok(cs) => SSL_CTX_load_verify_locations(ctx, cs.as_ptr(), std::ptr::null()) == 1,
+                        Err(_) => false,
+                    },
+                );
+                if loaded.is_none() {
+                    eprintln!("dixie: warning: no CA certificate store loaded (embedded bundle empty; system bundle probes also failed); TLS verification will fail");
+                }
+            }
             SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
         }
         ctx as usize
@@ -1575,6 +1689,29 @@ mod tests {
         let mut reader = BodyReader::new(&mut src, b"6\r\nab".to_vec());
         let body = read_body(&mut reader, 200, &headers(&[("transfer-encoding", "chunked")])).unwrap();
         assert_eq!(body, b"abcdef");
+    }
+
+    #[test]
+    fn ca_fallback_none_exist_returns_none() {
+        use std::cell::Cell;
+        let load_calls = Cell::new(0);
+        let got = first_loadable_ca(
+            &["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"],
+            |_| false,
+            |_| { load_calls.set(load_calls.get() + 1); true },
+        );
+        assert_eq!(got, None);
+        assert_eq!(load_calls.get(), 0, "load must not be attempted for missing files");
+    }
+
+    #[test]
+    fn ca_fallback_first_existing_loadable_wins() {
+        let got = first_loadable_ca(
+            &["/missing.crt", "/exists-but-broken.crt", "/exists.crt"],
+            |p| p != "/missing.crt",
+            |p| p == "/exists.crt",
+        );
+        assert_eq!(got.as_deref(), Some("/exists.crt"));
     }
 
     #[test]

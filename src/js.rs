@@ -14,9 +14,25 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::time::{Duration, Instant};
 
+// JSValue layout mirrors quickjs.h exactly, cfg for cfg: NaN-boxed u64
+// where the C header defines JS_NAN_BOXING (32-bit targets, x86_64,
+// Apple aarch64, riscv64), the 16-byte {u, tag} struct elsewhere
+// (Linux aarch64: 48-bit user VA makes the 47-bit NaN-boxing pointer
+// assumption false — PIE heap sits above 2^47). Getting this wrong is
+// silent memory corruption across every FFI call, hence the ABI check
+// exported from ffi_shim.c and asserted in check_jsvalue_abi().
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
 pub type JSValue = u64;
-const SHIFT: u32 = if cfg!(all(target_pointer_width = "64", any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))) { 47 } else { 32 };
+#[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JSValue { u: u64, tag: i64 }
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
+const SHIFT: u32 = if cfg!(any(target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))) { 47 } else { 32 };
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
 const fn mkval(tag: u64, val: u64) -> JSValue { (tag << SHIFT) | (val & 0xFFFF_FFFF) }
+#[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
+const fn mkval(tag: u64, val: u64) -> JSValue { JSValue { u: val & 0xFFFF_FFFF, tag: tag as i64 } }
 pub const UNDEFINED: JSValue = mkval(3, 0);
 const JS_EVAL_TYPE_GLOBAL: c_int = 0;
 const JS_EVAL_TYPE_MODULE: c_int = 1 << 0; // quickjs.h: module code
@@ -82,13 +98,49 @@ extern "C" {
 
 fn new_int(v: i32) -> JSValue { mkval(0, v as u32 as u64) }
 fn new_bool(b: bool) -> JSValue { mkval(1, if b { 1 } else { 0 }) }
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
 fn tag_of(v: JSValue) -> i64 { (v as i64) >> SHIFT }
+#[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
+fn tag_of(v: JSValue) -> i64 { v.tag }
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
+fn value_payload(v: JSValue) -> u64 { v & 0xFFFF_FFFF }
+#[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
+fn value_payload(v: JSValue) -> u64 { v.u & 0xFFFF_FFFF }
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
+fn value_as_module_ptr(v: JSValue) -> *mut JSModuleDef { (v & ((1u64 << SHIFT) - 1)) as *mut JSModuleDef }
+#[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
+fn value_as_module_ptr(v: JSValue) -> *mut JSModuleDef { v.u as *mut JSModuleDef }
 
 // Real JS_DupValue/JS_FreeValue semantics via the C shim (they are
 // header inlines upstream and __JS_FreeValue is not exported).
 extern "C" {
     fn dixie_js_dup(ctx: *mut JSContext, v: JSValue) -> JSValue;
     fn dixie_js_free(ctx: *mut JSContext, v: JSValue);
+    static dixie_jsvalue_size: usize;
+    fn dixie_js_undefined() -> JSValue;
+    fn dixie_js_mkint(v: c_int) -> JSValue;
+}
+
+/// Verify Rust's JSValue layout agrees with the C side on size AND
+/// encoding (a size-only check misses shift/tag mismatches). Cheap
+/// enough to assert at every runtime creation in debug builds.
+#[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
+fn abi_values_match(a: JSValue, b: JSValue) -> bool { a == b }
+/// Struct path: C's JS_MKVAL writes only the int32 half of the union —
+/// the upper 4 bytes are unspecified (usually zero, not guaranteed), so
+/// derived full-width equality would be a flake here (and check_jsvalue_abi
+/// runs in execute() via debug_assert). Compare tag + low 32 bits.
+#[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
+fn abi_values_match(a: JSValue, b: JSValue) -> bool {
+    tag_of(a) == tag_of(b) && value_payload(a) == value_payload(b)
+}
+
+fn check_jsvalue_abi() -> bool {
+    unsafe {
+        std::mem::size_of::<JSValue>() == dixie_jsvalue_size
+            && abi_values_match(dixie_js_undefined(), UNDEFINED)
+            && abi_values_match(dixie_js_mkint(-7), new_int(-7))
+    }
 }
 fn JS_DupValue(ctx: *mut JSContext, v: JSValue) -> JSValue { unsafe { dixie_js_dup(ctx, v) } }
 fn JS_FreeValue(ctx: *mut JSContext, v: JSValue) { unsafe { dixie_js_free(ctx, v) } }
@@ -417,7 +469,7 @@ unsafe extern "C" fn module_loader(ctx: *mut JSContext, module_name: *const c_ch
     // the JSModuleDef*. The module stays referenced by ctx->loaded_modules,
     // so free only the wrapper value (same contract as quickjs-libc's
     // js_module_loader).
-    let m = (val & ((1u64 << SHIFT) - 1)) as *mut JSModuleDef;
+    let m = value_as_module_ptr(val);
     JS_FreeValue(ctx, val);
     m
 }
@@ -978,7 +1030,7 @@ unsafe fn make_event(ctx: *mut JSContext, typ: &str, target: JSValue, key: Optio
 unsafe fn event_flag(ctx: *mut JSContext, ev: JSValue, prop: &str) -> bool {
     let name = std::ffi::CString::new(prop).unwrap();
     let v = JS_GetPropertyStr(ctx, ev, name.as_ptr());
-    let b = tag_of(v) == 1 && (v & 0xFFFF_FFFF) != 0;
+    let b = tag_of(v) == 1 && value_payload(v) != 0;
     JS_FreeValue(ctx, v);
     b
 }
@@ -1608,6 +1660,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
     // accumulated in PageState.
     let phase_timing = std::env::var_os("DIXIE_TIMING").is_some();
     let t_phase0 = Instant::now();
+    debug_assert!(check_jsvalue_abi(), "JSValue ABI mismatch between Rust and C QuickJS");
     unsafe {
         let rt = JS_NewRuntime();
         if rt.is_null() { out.errors.push("JS_NewRuntime failed".into()); return out; }
@@ -2023,6 +2076,12 @@ mod tests {
         assert_eq!(out.executed, 0);
         assert_eq!(out.failed, 1);
         assert!(out.errors.iter().any(|e| e.contains("could not load module")), "errors: {:?}", out.errors);
+    }
+
+    #[test]
+    fn jsvalue_abi_matches_c_side() {
+        assert_eq!(std::mem::size_of::<JSValue>(), unsafe { super::dixie_jsvalue_size });
+        assert!(super::check_jsvalue_abi(), "JSValue size/encoding mismatch vs C QuickJS");
     }
 
     #[test]
