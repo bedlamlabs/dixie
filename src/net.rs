@@ -1014,6 +1014,13 @@ extern "C" {
     fn SSL_CTX_set_default_verify_paths(ctx: *mut c_void) -> c_int;
     fn SSL_CTX_load_verify_locations(ctx: *mut c_void, cafile: *const c_char, capath: *const c_char) -> c_int;
     fn OPENSSL_init_ssl(opts: u64, settings: *const c_void) -> c_int;
+    fn SSL_CTX_get_cert_store(ctx: *const c_void) -> *mut c_void;
+    fn BIO_new_mem_buf(buf: *const c_void, len: c_int) -> *mut c_void;
+    fn BIO_free(bio: *mut c_void) -> c_int;
+    fn PEM_read_bio_X509(bio: *mut c_void, cert: *mut *mut c_void, cb: *mut c_void, u: *mut c_void) -> *mut c_void;
+    fn X509_STORE_add_cert(store: *mut c_void, cert: *mut c_void) -> c_int;
+    fn X509_free(cert: *mut c_void);
+    fn ERR_clear_error();
     fn SSL_CTX_set_verify(ctx: *mut c_void, mode: c_int, cb: *const c_void);
     fn SSL_new(ctx: *mut c_void) -> *mut c_void;
     fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
@@ -1036,6 +1043,47 @@ extern "C" {
 /// Pure over its injected predicates so the no-CA-store case is testable
 /// without touching the real filesystem or a live SSL_CTX.
 #[cfg(has_openssl)]
+/// Mozilla CA bundle (https://curl.se/ca/cacert.pem), embedded so the
+/// portable binary carries its own trust roots. System bundles are
+/// incomplete in practice: Apple's /etc/ssl/cert.pem lacks roots that
+/// real chains need (e.g. SSL.com TLS ECC Root CA 2022 behind
+/// Cloudflare-fronted sites), and a statically linked OpenSSL's
+/// compiled-in default paths may not exist on the target machine.
+/// Refresh by re-downloading from the curl.se URL above.
+const EMBEDDED_CA_BUNDLE: &[u8] = include_bytes!("../vendor/cacert.pem");
+
+/// Parse every certificate in the embedded bundle into the context
+/// store. Returns how many were added (duplicates are ignored by
+/// OpenSSL and not counted). Caller must hold a valid ctx.
+fn load_embedded_ca(ctx: *mut c_void) -> usize {
+    unsafe {
+        let store = SSL_CTX_get_cert_store(ctx);
+        if store.is_null() || EMBEDDED_CA_BUNDLE.is_empty() {
+            return 0;
+        }
+        let bio = BIO_new_mem_buf(EMBEDDED_CA_BUNDLE.as_ptr() as *const c_void, EMBEDDED_CA_BUNDLE.len() as c_int);
+        if bio.is_null() {
+            return 0;
+        }
+        let mut added = 0usize;
+        loop {
+            let cert = PEM_read_bio_X509(bio, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            if cert.is_null() {
+                break;
+            }
+            if X509_STORE_add_cert(store, cert) == 1 {
+                added += 1;
+            }
+            X509_free(cert);
+        }
+        BIO_free(bio);
+        // EOF surfaces as a queued PEM error; clear it so later TLS
+        // failures report their own error, not this expected one.
+        ERR_clear_error();
+        added
+    }
+}
+
 fn first_loadable_ca<F>(candidates: &[&str], exists: impl Fn(&str) -> bool, load: F) -> Option<String>
 where
     F: Fn(&str) -> bool,
@@ -1084,7 +1132,15 @@ fn shared_ctx() -> *mut c_void {
                         eprintln!("dixie: warning: SSL_CERT_FILE={} does not exist; TLS verification may fail", f.to_string_lossy());
                     }
                 }
-            } else {
+            }
+            // Embedded Mozilla roots are the floor, additive to any
+            // operator/default store above: extra public roots never
+            // break a private chain, and a stale or missing system
+            // bundle must not be able to break public TLS. Only if the
+            // embedded bundle somehow yields nothing do we fall back to
+            // probing well-known system/Homebrew bundle paths.
+            let embedded_added = load_embedded_ca(ctx);
+            if embedded_added == 0 && !operator_ca {
                 let loaded = first_loadable_ca(
                     &["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem", "/usr/local/etc/openssl@3/cert.pem"],
                     |p| std::path::Path::new(p).exists(),
@@ -1094,7 +1150,7 @@ fn shared_ctx() -> *mut c_void {
                     },
                 );
                 if loaded.is_none() {
-                    eprintln!("dixie: warning: no CA certificate store loaded (tried ca-certificates.crt, ca-bundle.crt, /etc/ssl/cert.pem, Homebrew openssl@3 cert.pem); TLS verification will fail");
+                    eprintln!("dixie: warning: no CA certificate store loaded (embedded bundle empty; system bundle probes also failed); TLS verification will fail");
                 }
             }
             SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
