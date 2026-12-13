@@ -1012,6 +1012,7 @@ extern "C" {
     fn TLS_client_method() -> *const c_void;
     fn SSL_CTX_new(method: *const c_void) -> *mut c_void;
     fn SSL_CTX_set_default_verify_paths(ctx: *mut c_void) -> c_int;
+    fn SSL_CTX_load_verify_locations(ctx: *mut c_void, cafile: *const c_char, capath: *const c_char) -> c_int;
     fn SSL_CTX_set_verify(ctx: *mut c_void, mode: c_int, cb: *const c_void);
     fn SSL_new(ctx: *mut c_void) -> *mut c_void;
     fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
@@ -1036,9 +1037,34 @@ extern "C" {
 #[cfg(has_openssl)]
 fn shared_ctx() -> *mut c_void {
     static CTX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| unsafe {
+        // Host openssl.cnf drift must not change behavior: a static libcrypto
+        // still reads $OPENSSLDIR/openssl.cnf, and a host config that activates
+        // an unloadable provider would break TLS differently per machine.
+        // Point OPENSSL_CONF at an empty file before first init (unless the
+        // operator set it explicitly); the default provider auto-loads.
+        if std::env::var_os("OPENSSL_CONF").is_none() {
+            std::env::set_var("OPENSSL_CONF", "/dev/null");
+        }
         let ctx = SSL_CTX_new(TLS_client_method());
         if !ctx.is_null() {
-            SSL_CTX_set_default_verify_paths(ctx);
+            if SSL_CTX_set_default_verify_paths(ctx) != 1 {
+                // Fallback CA bundles (Debian/Ubuntu ship the hashed dir and
+                // ca-certificates.crt; Alpine/macOS ship cert.pem). Never fall
+                // back to skipping verification — warn loud and let the
+                // handshake fail with SSL_VERIFY_PEER still set.
+                let mut loaded: Option<&str> = None;
+                for cand in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"] {
+                    if !std::path::Path::new(cand).exists() { continue; }
+                    match CString::new(cand) {
+                        Ok(cs) if SSL_CTX_load_verify_locations(ctx, cs.as_ptr(), std::ptr::null()) == 1 => { loaded = Some(cand); break; }
+                        _ => {}
+                    }
+                }
+                match loaded {
+                    Some(path) => eprintln!("dixie: CA store loaded from fallback {path}"),
+                    None => eprintln!("dixie: warning: no CA certificate store loaded; TLS verification will fail"),
+                }
+            }
             SSL_CTX_set_verify(ctx, 0x01, std::ptr::null()); // SSL_VERIFY_PEER
         }
         ctx as usize

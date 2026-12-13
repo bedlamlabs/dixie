@@ -81,15 +81,11 @@ fn main() {
     };
     let static_mode = link_kind == "static";
     let mut found_ssl = false;
-    for cand in [
-        "/usr/local/ssl-static/lib",
-        "/opt/homebrew/opt/openssl@3/lib",
-        "/usr/local/opt/openssl@3/lib",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/lib",
-        "/usr/local/lib",
-    ] {
+    let ssl_static_env = env::var("DIXIE_SSL_STATIC_DIR").ok();
+    let mut ssl_candidates: Vec<String> = Vec::new();
+    if let Some(dir) = &ssl_static_env { ssl_candidates.push(dir.clone()); }
+    ssl_candidates.extend(["/usr/local/ssl-static/lib", "/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib", "/usr/local/lib"].iter().map(|s| s.to_string()));
+    for cand in &ssl_candidates {
         let has = if static_mode {
             Path::new(cand).join("libssl.a").exists()
         } else {
@@ -108,21 +104,39 @@ fn main() {
         println!("cargo:rustc-link-lib={link_kind}=crypto");
         println!("cargo:rustc-cfg=has_openssl");
     }
+    // zlib: static .a in static mode; if none exists (macOS system zlib has
+    // only the .tbd stub), fall back to the dynamic system zlib — an OS
+    // library reference is fine for a self-contained binary on macOS.
+    let mut z_candidates: Vec<String> = Vec::new();
+    if let Some(dir) = &ssl_static_env { z_candidates.push(dir.clone()); }
+    z_candidates.extend(["/usr/local/ssl-static/lib", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/opt/homebrew/lib"].iter().map(|s| s.to_string()));
     let mut found_z = false;
-    for cand in ["/usr/local/ssl-static/lib", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/opt/homebrew/lib"] {
-        let has = std::fs::read_dir(cand).map(|rd| rd.flatten().any(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if static_mode { return n == "libz.a"; }
-            n == "libz.dylib" || n == "libz.so" || n.starts_with("libz.so.1") || (n.starts_with("libz.1") && n.ends_with(".dylib"))
-        })).unwrap_or(false);
-        if has {
-            println!("cargo:rustc-link-search=native={cand}");
-            found_z = true;
-            break;
+    let mut z_kind = link_kind;
+    if static_mode {
+        for cand in &z_candidates {
+            if Path::new(cand).join("libz.a").exists() {
+                println!("cargo:rustc-link-search=native={cand}");
+                found_z = true;
+                break;
+            }
+        }
+    }
+    if !found_z {
+        for cand in &z_candidates {
+            let has = std::fs::read_dir(cand).map(|rd| rd.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n == "libz.dylib" || n == "libz.so" || n.starts_with("libz.so.1") || n == "libz.tbd" || (n.starts_with("libz.1") && n.ends_with(".dylib")) || (n.starts_with("libz.") && n.ends_with(".tbd"))
+            })).unwrap_or(false);
+            if has {
+                println!("cargo:rustc-link-search=native={cand}");
+                found_z = true;
+                z_kind = "dylib";
+                break;
+            }
         }
     }
     if found_z {
-        println!("cargo:rustc-link-lib={link_kind}=z");
+        println!("cargo:rustc-link-lib={z_kind}=z");
         println!("cargo:rustc-cfg=has_zlib");
     }
 }

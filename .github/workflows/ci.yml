@@ -63,12 +63,14 @@ jobs:
             -v "$PWD":/src -w /src -e DIXIE_STATIC_LINKS=1 rust:alpine sh -c '
               apk add --no-cache gcc g++ make perl musl-dev linux-headers binutils file curl ca-certificates &&
               mkdir -p /tmp/deps && cd /tmp/deps &&
-              curl -fsSL https://www.openssl.org/source/openssl-3.5.0.tar.gz | tar xz &&
+              curl -fsSL -o openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz &&
+              echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  openssl.tar.gz" | sha256sum -c - &&
+              tar xz -f openssl.tar.gz &&
               cd openssl-3.5.0 &&
               case "$(uname -m)" in x86_64) OSSL_TARGET=linux-x86_64;; aarch64) OSSL_TARGET=linux-aarch64;; *) echo "unknown arch $(uname -m)"; exit 1;; esac &&
               ./Configure "$OSSL_TARGET" no-shared --libdir=lib --openssldir=/etc/ssl --prefix=/usr/local/ssl-static &&
               make -j"$(nproc)" build_sw && make install_sw &&
-              cd /tmp/deps && curl -fsSL -o zlib.tar.gz https://zlib.net/fossils/zlib-1.3.1.tar.gz && tar xz -f zlib.tar.gz &&
+              cd /tmp/deps && curl -fsSL -o zlib.tar.gz https://zlib.net/fossils/zlib-1.3.1.tar.gz && echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  zlib.tar.gz" | sha256sum -c - && tar xz -f zlib.tar.gz &&
               cd zlib-1.3.1 && ./configure --static --prefix=/usr/local/ssl-static &&
               make -j"$(nproc)" && make install &&
               cd /src &&
@@ -81,6 +83,15 @@ jobs:
               ./target/release/dixie links https://example.com --format json --no-js --timeout 15000 > /tmp/links.json &&
               head -c 200 /tmp/links.json && echo
             '
+      # The Alpine smoke cannot see the Debian CA-store case (no
+      # /etc/ssl/cert.pem; hashed /etc/ssl/certs instead). Run the same
+      # binary in the container families Scout actually ships.
+      - name: Smoke in debian:bookworm-slim
+        run: |
+          docker run --rm -v "$PWD":/src -w /src debian:bookworm-slim sh -c 'apt-get update -qq && apt-get install -y -qq ca-certificates >/dev/null && ./target/release/dixie --version && ./target/release/dixie render https://example.com --format json --timeout 15000 > /tmp/r.json && head -c 200 /tmp/r.json && echo'
+      - name: Smoke in ubuntu:24.04
+        run: |
+          docker run --rm -v "$PWD":/src -w /src ubuntu:24.04 bash -c 'apt-get update -qq && apt-get install -y -qq ca-certificates >/dev/null && ./target/release/dixie --version && ./target/release/dixie render https://example.com --format json --timeout 15000 > /tmp/r.json && head -c 200 /tmp/r.json && echo'
 
   node:
     name: Node (library build + tests)

@@ -19,11 +19,13 @@ jobs:
         include:
           - os: macos-latest
             platform: macos-arm64
+            arch: arm64
             target: aarch64-apple-darwin
             binary_path: target/aarch64-apple-darwin/release/dixie
             run_tests: true
           - os: macos-latest
             platform: macos-x86_64
+            arch: x86_64
             target: x86_64-apple-darwin
             binary_path: target/x86_64-apple-darwin/release/dixie
             # Cross-built on Apple Silicon; running the x86_64 test binaries
@@ -55,12 +57,14 @@ jobs:
             -v "$PWD":/src -w /src -e DIXIE_STATIC_LINKS=1 rust:alpine sh -c '
               apk add --no-cache gcc g++ make perl musl-dev linux-headers binutils file curl ca-certificates &&
               mkdir -p /tmp/deps && cd /tmp/deps &&
-              curl -fsSL https://www.openssl.org/source/openssl-3.5.0.tar.gz | tar xz &&
+              curl -fsSL -o openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz &&
+              echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  openssl.tar.gz" | sha256sum -c - &&
+              tar xz -f openssl.tar.gz &&
               cd openssl-3.5.0 &&
               case "$(uname -m)" in x86_64) OSSL_TARGET=linux-x86_64;; aarch64) OSSL_TARGET=linux-aarch64;; *) echo "unknown arch $(uname -m)"; exit 1;; esac &&
               ./Configure "$OSSL_TARGET" no-shared --libdir=lib --openssldir=/etc/ssl --prefix=/usr/local/ssl-static &&
               make -j"$(nproc)" build_sw && make install_sw &&
-              cd /tmp/deps && curl -fsSL -o zlib.tar.gz https://zlib.net/fossils/zlib-1.3.1.tar.gz && tar xz -f zlib.tar.gz &&
+              cd /tmp/deps && curl -fsSL -o zlib.tar.gz https://zlib.net/fossils/zlib-1.3.1.tar.gz && echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  zlib.tar.gz" | sha256sum -c - && tar xz -f zlib.tar.gz &&
               cd zlib-1.3.1 && ./configure --static --prefix=/usr/local/ssl-static &&
               make -j"$(nproc)" && make install &&
               cd /src &&
@@ -72,23 +76,61 @@ jobs:
               head -c 200 /tmp/render.json && echo
             '
 
+      # macOS assets link OpenSSL statically too: a dylib link against
+      # Homebrew would only run where openssl@3 sits at that exact path
+      # (and the x86_64 cross would pick the arm64 dylib). Source-build
+      # static OpenSSL per Apple target into $DIXIE_SSL_STATIC_DIR.
+      - name: Build static OpenSSL (macOS)
+        if: ${{ !matrix.docker_arch }}
+        env:
+          DIXIE_SSL_PREFIX: ${{ github.workspace }}/.ssl-static
+        run: |
+          mkdir -p /tmp/ossl && cd /tmp/ossl
+          curl -fsSL -o openssl.tar.gz https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz
+          echo "344d0a79f1a9b08029b0744e2cc401a43f9c90acd1044d09a530b4885a8e9fc0  openssl.tar.gz" | shasum -a 256 -c -
+          tar xzf openssl.tar.gz
+          cd openssl-3.5.0
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            export CC="cc -arch x86_64"
+            OSSL_TARGET=darwin64-x86_64-cc
+          else
+            OSSL_TARGET=darwin64-arm64-cc
+          fi
+          ./Configure "$OSSL_TARGET" no-shared --libdir=lib --openssldir=/etc/ssl --prefix="$DIXIE_SSL_PREFIX"
+          make -j"$(sysctl -n hw.ncpu)" build_sw
+          make install_sw
+
       - name: Install Rust target (macOS)
         if: ${{ !matrix.docker_arch }}
         run: rustup target add ${{ matrix.target }}
 
       - name: Cargo test (macOS)
         if: ${{ !matrix.docker_arch && matrix.run_tests }}
+        env:
+          DIXIE_STATIC_LINKS: "1"
+          DIXIE_SSL_STATIC_DIR: ${{ github.workspace }}/.ssl-static/lib
         run: cargo test --target ${{ matrix.target }}
 
       - name: Cargo build (release, macOS)
         if: ${{ !matrix.docker_arch }}
+        env:
+          DIXIE_STATIC_LINKS: "1"
+          DIXIE_SSL_STATIC_DIR: ${{ github.workspace }}/.ssl-static/lib
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Smoke (macOS)
         if: ${{ !matrix.docker_arch }}
         run: |
           ./${{ matrix.binary_path }} --version
+          otool -L ./${{ matrix.binary_path }} | tee /tmp/otool.txt
+          if grep -qi homebrew /tmp/otool.txt; then echo "FAIL: binary links Homebrew libraries"; exit 1; fi
+          lipo -info ./${{ matrix.binary_path }} | grep -q "${{ matrix.arch }}"
           ./${{ matrix.binary_path }} render https://example.com --format json --timeout 15000 > /tmp/render-smoke.json && head -c 200 /tmp/render-smoke.json && echo
+
+      - name: Smoke macos-x86_64 under Rosetta
+        if: ${{ matrix.platform == 'macos-x86_64' }}
+        run: |
+          arch -x86_64 ./${{ matrix.binary_path }} render https://example.com --format json --timeout 15000 > /tmp/render-rosetta.json && head -c 200 /tmp/render-rosetta.json && echo
 
       - name: Package binary
         run: |
