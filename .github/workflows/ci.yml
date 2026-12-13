@@ -61,7 +61,7 @@ jobs:
         run: |
           docker run --rm --platform linux/${{ matrix.docker_arch }} \
             -v "$PWD":/src -w /src -e DIXIE_STATIC_LINKS=1 rust:alpine sh -c '
-              apk add --no-cache gcc g++ make perl musl-dev linux-headers binutils curl &&
+              apk add --no-cache gcc g++ make perl musl-dev linux-headers binutils file curl &&
               mkdir -p /tmp/deps && cd /tmp/deps &&
               curl -fsSL https://www.openssl.org/source/openssl-3.5.0.tar.gz | tar xz &&
               cd openssl-3.5.0 &&
