@@ -103,13 +103,15 @@ fn main() {
         println!("cargo:rustc-link-lib={link_kind}=ssl");
         println!("cargo:rustc-link-lib={link_kind}=crypto");
         println!("cargo:rustc-cfg=has_openssl");
+    } else {
+        println!("cargo:warning=OpenSSL not found: https is unavailable in this build (has_openssl off)");
     }
     // zlib: static .a in static mode; if none exists (macOS system zlib has
     // only the .tbd stub), fall back to the dynamic system zlib — an OS
     // library reference is fine for a self-contained binary on macOS.
     let mut z_candidates: Vec<String> = Vec::new();
     if let Some(dir) = &ssl_static_env { z_candidates.push(dir.clone()); }
-    z_candidates.extend(["/usr/local/ssl-static/lib", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/opt/homebrew/lib"].iter().map(|s| s.to_string()));
+    z_candidates.extend(["/usr/local/ssl-static/lib", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/local/lib", "/opt/homebrew/lib"].iter().map(|s| s.to_string()));
     let mut found_z = false;
     let mut z_kind = link_kind;
     if static_mode {
@@ -138,5 +140,7 @@ fn main() {
     if found_z {
         println!("cargo:rustc-link-lib={z_kind}=z");
         println!("cargo:rustc-cfg=has_zlib");
+    } else {
+        println!("cargo:warning=zlib not found: gzip responses will be passed through undecoded (has_zlib off)");
     }
 }
