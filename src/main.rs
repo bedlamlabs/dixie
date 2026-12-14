@@ -411,6 +411,118 @@ fn json_escape(s: &str) -> String {
 }
 fn jstr(s: &str) -> String { format!("\"{}\"", json_escape(s)) }
 
+// Minimal std-only JSON validity check (no serde in this binary). Page-provided
+// JSON-LD is spliced into the render JSON, so one malformed block must not be
+// able to invalidate the whole document. Accepts complete values only.
+fn json_is_valid(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    fn ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r') { *i += 1; }
+    }
+    fn lit(b: &[u8], i: &mut usize, word: &[u8]) -> bool {
+        if b.len() - *i >= word.len() && &b[*i..*i + word.len()] == word { *i += word.len(); true } else { false }
+    }
+    fn string(b: &[u8], i: &mut usize) -> bool {
+        if b.get(*i) != Some(&b'"') { return false; }
+        *i += 1;
+        while *i < b.len() {
+            match b[*i] {
+                b'"' => { *i += 1; return true; }
+                b'\\' => {
+                    *i += 1;
+                    match b.get(*i) {
+                        Some(b'"') | Some(b'\\') | Some(b'/') | Some(b'b') | Some(b'f')
+                        | Some(b'n') | Some(b'r') | Some(b't') => *i += 1,
+                        Some(b'u') => {
+                            if *i + 4 >= b.len() { return false; }
+                            let hex = &b[*i + 1..*i + 5];
+                            if !hex.iter().all(|c| c.is_ascii_hexdigit()) { return false; }
+                            *i += 5;
+                        }
+                        _ => return false,
+                    }
+                }
+                c if c < 0x20 => return false,
+                _ => *i += 1,
+            }
+        }
+        false
+    }
+    fn number(b: &[u8], i: &mut usize) -> bool {
+        let start = *i;
+        if b.get(*i) == Some(&b'-') { *i += 1; }
+        match b.get(*i) {
+            Some(b'0') => *i += 1,
+            Some(c) if c.is_ascii_digit() => { while b.get(*i).is_some_and(|c| c.is_ascii_digit()) { *i += 1; } }
+            _ => return false,
+        }
+        if b.get(*i) == Some(&b'.') {
+            *i += 1;
+            if !b.get(*i).is_some_and(|c| c.is_ascii_digit()) { return false; }
+            while b.get(*i).is_some_and(|c| c.is_ascii_digit()) { *i += 1; }
+        }
+        if matches!(b.get(*i), Some(b'e') | Some(b'E')) {
+            *i += 1;
+            if matches!(b.get(*i), Some(b'+') | Some(b'-')) { *i += 1; }
+            if !b.get(*i).is_some_and(|c| c.is_ascii_digit()) { return false; }
+            while b.get(*i).is_some_and(|c| c.is_ascii_digit()) { *i += 1; }
+        }
+        *i > start
+    }
+    fn value(b: &[u8], i: &mut usize) -> bool {
+        ws(b, i);
+        match b.get(*i) {
+            Some(b'{') => {
+                *i += 1; ws(b, i);
+                if b.get(*i) == Some(&b'}') { *i += 1; return true; }
+                loop {
+                    ws(b, i);
+                    if !string(b, i) { return false; }
+                    ws(b, i);
+                    if b.get(*i) != Some(&b':') { return false; }
+                    *i += 1;
+                    if !value(b, i) { return false; }
+                    ws(b, i);
+                    match b.get(*i) {
+                        Some(b',') => { *i += 1; }
+                        Some(b'}') => { *i += 1; return true; }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b'[') => {
+                *i += 1; ws(b, i);
+                if b.get(*i) == Some(&b']') { *i += 1; return true; }
+                loop {
+                    if !value(b, i) { return false; }
+                    ws(b, i);
+                    match b.get(*i) {
+                        Some(b',') => { *i += 1; }
+                        Some(b']') => { *i += 1; return true; }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b'"') => string(b, i),
+            Some(b't') => lit(b, i, b"true"),
+            Some(b'f') => lit(b, i, b"false"),
+            Some(b'n') => lit(b, i, b"null"),
+            Some(c) if *c == b'-' || c.is_ascii_digit() => number(b, i),
+            _ => false,
+        }
+    }
+    if !value(b, &mut i) { return false; }
+    ws(b, &mut i);
+    i == b.len()
+}
+
+// JSON-LD blocks for the render JSON: valid documents stay structured, anything
+// malformed is embedded as an escaped string so stdout remains parseable.
+fn jsonld_json(raw: &[String]) -> String {
+    raw.iter().map(|block| if json_is_valid(block) { block.clone() } else { jstr(block) }).collect::<Vec<_>>().join(", ")
+}
+
 #[derive(Clone)]
 struct NetEntry { url: String, status: u16, ms: u64, bytes: usize }
 
@@ -1199,7 +1311,7 @@ fn page_json(loaded: &Loaded, page: &Page) -> String {
     let og_parts: Vec<String> = page.og.iter().map(|(k, v)| format!("{}: {}", jstr(k), jstr(v))).collect();
     s.push_str(&og_parts.join(", "));
     s.push_str("}, \"jsonLd\": [");
-    s.push_str(&page.jsonld_raw.join(", "));
+    s.push_str(&jsonld_json(&page.jsonld_raw));
     s.push_str("]},\n");
     let heads: Vec<String> = page.headings.iter().map(|(l, t)| format!("{{\"level\": {}, \"text\": {}}}", l, jstr(t))).collect();
     s.push_str(&format!("  \"headings\": [{}],\n", heads.join(", ")));
@@ -1929,6 +2041,26 @@ mod tests {
     fn join_all_specs(st: &SpecState) {
         let hs: Vec<_> = st.handles.lock().unwrap().drain().map(|(_, h)| h).collect();
         for h in hs { let _ = h.join(); }
+    }
+
+    #[test]
+    fn jsonld_blocks_cannot_break_render_json() {
+        assert!(json_is_valid(r#"{"@type":"JobPosting","title":"A"}"#));
+        assert!(json_is_valid(r#"[1,2,{"a":[true,null,-1.5e3]}]"#));
+        assert!(json_is_valid(r#""str\u00e9""#));
+        assert!(!json_is_valid(r#"{"a":1,}"#));
+        assert!(!json_is_valid(r#"{"a":1} trailing"#));
+        assert!(!json_is_valid(r#"not json"#));
+        assert!(!json_is_valid(r#"{"a": "unterminated}"#));
+        assert!(!json_is_valid(""));
+        let out = jsonld_json(&[
+            r#"{"@type":"JobPosting"}"#.to_string(),
+            r#"{broken: "oops"}"#.to_string(),
+        ]);
+        // Valid block is verbatim; malformed block is a JSON string with
+        // escaped quotes, so the enclosing array is still valid JSON.
+        assert_eq!(out, r#"{"@type":"JobPosting"}, "{broken: \"oops\"}""#);
+        assert_eq!(jsonld_json(&[]), "");
     }
 
     #[test]
