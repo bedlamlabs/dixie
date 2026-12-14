@@ -11,19 +11,22 @@ permissions:
 jobs:
   release:
     name: Build and publish ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # No ARM self-hosted runner exists, so the arm64 legs stay on hosted
+          # runners; x64 legs use the org's self-hosted pool (Default group,
+          # visible to every repo).
+          - runs_on: macos-latest
             platform: macos-arm64
             arch: arm64
             target: aarch64-apple-darwin
             binary_path: target/aarch64-apple-darwin/release/dixie
             run_tests: true
-          - os: macos-latest
+          - runs_on: [self-hosted, macOS, X64, CI]  # MBP-19 (Intel)
             platform: macos-x86_64
             arch: x86_64
             target: x86_64-apple-darwin
@@ -31,13 +34,13 @@ jobs:
             # Cross-built on Apple Silicon; running the x86_64 test binaries
             # under Rosetta is not part of the release gate.
             run_tests: false
-          - os: ubuntu-latest
+          - runs_on: [self-hosted, Linux, X64, CI]  # HP1/HP2/HPX1/HPX2/HPX4
             platform: linux-x64
             target: x86_64-unknown-linux-musl
             docker_arch: amd64
             binary_path: target/release/dixie
             run_tests: true
-          - os: ubuntu-24.04-arm
+          - runs_on: ubuntu-24.04-arm
             platform: linux-arm64
             target: aarch64-unknown-linux-musl
             docker_arch: arm64
