@@ -50,7 +50,7 @@ jobs:
       matrix:
         include:
           # Docker-based musl build: the self-hosted HP pool has Docker.
-          - runs_on: [self-hosted, CI, Linux]
+          - runs_on: [self-hosted, CI, Linux, X64]
             platform: linux-x64
             docker_arch: amd64
           - runs_on: ubuntu-24.04-arm
