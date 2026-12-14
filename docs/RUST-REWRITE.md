@@ -131,6 +131,22 @@ surfaces (planned), SSRF block lists (done, URL/CIDR forms partial).
 8. Scout contract suite (86 tests) + TS Dixie suite golden suite against
    the new binary; fleet install via repair-crawler-host.sh swap.
 
+## Renderer hardening 2026-12-14
+
+- Render JSON embeds JSON-LD safely: valid `application/ld+json` blocks stay
+  structured under `meta.jsonLd`; malformed blocks become escaped JSON strings
+  (std-only validator in `src/main.rs`, `json_is_valid` / `jsonld_json`), so one
+  bad block can no longer invalidate the whole stdout document. Test:
+  `tests::jsonld_blocks_cannot_break_render_json`.
+- `build.rs` library probes are target-aware: the zlib search now includes
+  `/usr/lib/aarch64-linux-gnu` (it already covered x86_64), runtime sonames
+  (`libz.so.1`, `libssl.so.3`) are accepted without `-dev` symlinks, and a
+  missing library emits a `cargo:warning` instead of silently dropping
+  `has_zlib` / `has_openssl`.
+- Release matrix covers the Scout fleet architectures: `macos-arm64`,
+  `macos-x64` (Intel Mac, native `macos-13` runner), `linux-x64` and
+  `linux-aarch64` (cross-compiled for the Raspberry Pi fleet).
+
 ## Build / test / bench
 
 ```bash

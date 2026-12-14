@@ -81,11 +81,21 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=ssl");
         println!("cargo:rustc-link-lib=dylib=crypto");
         println!("cargo:rustc-cfg=has_openssl");
+    } else {
+        println!("cargo:warning=OpenSSL not found: https is unavailable in this build (has_openssl off)");
     }
     let mut found_z = false;
-    for cand in ["/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/opt/homebrew/lib"] {
+    for cand in [
+        "/usr/lib",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/local/lib",
+        "/opt/homebrew/lib",
+    ] {
         let has = std::fs::read_dir(cand).map(|rd| rd.flatten().any(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
+            // Accept the runtime soname (libz.so.1) as well as the -dev
+            // symlink: worker images ship runtime libs, not headers.
             n == "libz.dylib" || n == "libz.so" || n.starts_with("libz.so.1") || (n.starts_with("libz.1") && n.ends_with(".dylib"))
         })).unwrap_or(false);
         if has {
@@ -97,5 +107,7 @@ fn main() {
     if found_z {
         println!("cargo:rustc-link-lib=dylib=z");
         println!("cargo:rustc-cfg=has_zlib");
+    } else {
+        println!("cargo:warning=zlib not found: gzip responses will be passed through undecoded (has_zlib off)");
     }
 }

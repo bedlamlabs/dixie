@@ -19,21 +19,46 @@ jobs:
         include:
           - os: macos-latest
             platform: macos-arm64
+          # Intel Macs in the Scout fleet (mbp-19 / wopr): native x64 runner.
+          - os: macos-13
+            platform: macos-x64
           - os: ubuntu-latest
             platform: linux-x64
+          # Raspberry Pi fleet (nano, micro) is aarch64: cross-compiled below.
+          - os: ubuntu-latest
+            platform: linux-aarch64
+            target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
-      - name: Install OpenSSL
-        if: runner.os == 'Linux'
+      - name: Install OpenSSL (native Linux)
+        if: runner.os == 'Linux' && matrix.target == ''
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: Install aarch64 cross toolchain
+        if: matrix.target != ''
+        run: |
+          sudo dpkg --add-architecture arm64
+          # Keep the default sources amd64-only; arm64 packages come from ports.
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+          . /etc/os-release
+          printf 'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports %s main restricted universe multiverse\ndeb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports %s-updates main restricted universe multiverse\n' "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/arm64-ports.list
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libssl-dev:arm64 zlib1g-dev:arm64
+          rustup target add aarch64-unknown-linux-gnu
       - name: Cargo test
+        if: matrix.target == ''
         run: cargo test
       - name: Cargo build (release)
-        run: cargo build --release
+        run: cargo build --release ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          PKG_CONFIG_ALLOW_CROSS: "1"
       - name: Package binary
         run: |
           mkdir -p dist-release
-          cp target/release/dixie dist-release/dixie-${{ matrix.platform }}
+          cp target/${{ matrix.target && format('{0}/', matrix.target) || '' }}release/dixie dist-release/dixie-${{ matrix.platform }}
           tar -czf dixie-${{ matrix.platform }}.tar.gz -C dist-release dixie-${{ matrix.platform }}
           shasum -a 256 dixie-${{ matrix.platform }}.tar.gz > dixie-${{ matrix.platform }}.tar.gz.sha256 || sha256sum dixie-${{ matrix.platform }}.tar.gz > dixie-${{ matrix.platform }}.tar.gz.sha256
       - name: Upload to GitHub Release
