@@ -17,12 +17,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # ARM GAP (open): the org has no ARM self-hosted runner, only
-          # Linux X64 (HP pool) and macOS X64 (MBP-19). The arm64 legs stay on
-          # hosted runners until one is registered; candidates are the Apple
-          # Silicon Macs (m1max, m2pro, mba) for macOS and nothing suitable for
-          # Linux ARM except the Raspberry Pis. Hosted ubuntu-24.04-arm has been
-          # responsive; hosted macos-latest is the leg that stalls.
+          # UNRESOLVED EXCEPTION, pending Geoffrey's direction: the org has no
+          # ARM self-hosted runner, only Linux X64 (HP pool) and macOS X64
+          # (MBP-19). These arm64 legs therefore still use hosted runners; that
+          # is NOT an approved decision or a completed migration to self-hosted.
+          # Candidates once ARM capacity exists: m1max/m2pro/mba (macOS ARM);
+          # Linux ARM would need the Raspberry Pis or new hardware.
           - runs_on: macos-latest
             platform: macos-arm64
             arch: arm64
