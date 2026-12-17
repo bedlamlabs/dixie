@@ -54860,6 +54860,11 @@ static BOOL js_weakref_is_live(JSValueConst val)
     void *p;
     if (JS_IsUndefined(val))
         return TRUE;
+    /* Only objects/symbols carry the weakref-visible refcount header;
+       dereferencing a primitive (e.g. WeakMap.has(1)) read the address
+       derived from the raw JSValue and segfaulted (dixie Castlery crash). */
+    if (!js_weakref_is_target(val))
+        return FALSE;
     p = JS_VALUE_GET_PTR(val);
     return (js_rc(p)->ref_count != 0);
 }
@@ -55128,7 +55133,12 @@ static JSMapRecord *map_find_record(JSContext *ctx, JSMapState *s,
     h = map_hash_key(key, s->hash_bits);
     for(h = s->hash_table[h]; h != 0; h = mr->hash_next) {
         mr = &s->records[h - 1];
-        if (s->is_weak && !js_weakref_is_live(key)) {
+        /* WeakMap/WeakSet lookups may only match live *targets* (stored
+           keys); the lookup key itself need not be an object. */
+        if (s->is_weak && !js_weakref_is_target(key)) {
+            return NULL;
+        }
+        if (s->is_weak && !js_weakref_is_live(mr->key)) {
             /* cannot match */
         } else {
             if (js_same_value_zero(ctx, mr->key, key))
@@ -55393,6 +55403,8 @@ static JSValue js_map_get(JSContext *ctx, JSValueConst this_val,
     if (!s)
         return JS_EXCEPTION;
     key = map_normalize_key_const(ctx, argv[0]);
+    if (s->is_weak && !js_weakref_is_target(key))
+        return JS_UNDEFINED;
     mr = map_find_record(ctx, s, key);
     if (!mr)
         return JS_UNDEFINED;
@@ -55479,6 +55491,8 @@ static JSValue js_map_has(JSContext *ctx, JSValueConst this_val,
     if (!s)
         return JS_EXCEPTION;
     key = map_normalize_key_const(ctx, argv[0]);
+    if (s->is_weak && !js_weakref_is_target(key))
+        return JS_FALSE;
     mr = map_find_record(ctx, s, key);
     return JS_NewBool(ctx, mr != NULL);
 }

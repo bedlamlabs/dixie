@@ -74,6 +74,7 @@ extern "C" {
     fn JS_NewStringLen(ctx: *mut JSContext, str1: *const c_char, len1: usize) -> JSValue;
     fn JS_NewObject(ctx: *mut JSContext) -> JSValue;
     fn JS_NewObjectClass(ctx: *mut JSContext, class_id: c_int) -> JSValue;
+    fn JS_SetClassProto(ctx: *mut JSContext, class_id: u32, obj: JSValue);
     fn JS_SetPropertyStr(ctx: *mut JSContext, this_obj: JSValue, prop: *const c_char, val: JSValue) -> c_int;
     fn JS_GetPropertyStr(ctx: *mut JSContext, this_obj: JSValue, prop: *const c_char) -> JSValue;
     fn JS_SetPropertyUint32(ctx: *mut JSContext, this_obj: JSValue, idx: u32, val: JSValue) -> c_int;
@@ -96,8 +97,12 @@ extern "C" {
     fn js_free(ctx: *mut JSContext, ptr: *mut c_void);
 }
 
+pub const NULL: JSValue = mkval(2, 0);
 fn new_int(v: i32) -> JSValue { mkval(0, v as u32 as u64) }
 fn new_bool(b: bool) -> JSValue { mkval(1, if b { 1 } else { 0 }) }
+fn new_null() -> JSValue { NULL }
+fn is_undefined(v: JSValue) -> bool { tag_of(v) == 3 }
+fn is_null(v: JSValue) -> bool { tag_of(v) == 2 }
 #[cfg(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple")))]
 fn tag_of(v: JSValue) -> i64 { (v as i64) >> SHIFT }
 #[cfg(not(any(target_pointer_width = "32", target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "aarch64", target_vendor = "apple"))))]
@@ -179,8 +184,12 @@ fn new_string(ctx: *mut JSContext, s: &str) -> JSValue {
 // loop records an error entry instead of spinning forever.
 
 fn script_type_allowed(typ: &str) -> bool {
-    // same filter rules as main.rs's collection step
-    !(typ == "application/ld+json" || typ.contains("template") || typ.contains("json"))
+    // same filter rules as main.rs's collection step: only executable JS types
+    let t = typ.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    t.is_empty() || t == "module" || matches!(t.as_str(),
+        "text/javascript" | "application/javascript" | "text/ecmascript" |
+        "application/ecmascript" | "application/x-javascript" |
+        "text/jscript" | "text/livescript")
 }
 
 fn chain_connected(doc: &Doc, from: usize) -> bool {
@@ -490,8 +499,17 @@ fn exception_string(ctx: *mut JSContext) -> String {
     unsafe {
         let e = JS_GetException(ctx);
         let s = to_string(ctx, e);
+        // DIXIE_DEBUG_STACK=1 appends the JS stack to recorded errors (the
+        // default message shape stays unchanged for Maxwell/Scout consumers).
+        let extra = if std::env::var_os("DIXIE_DEBUG_STACK").is_some() {
+            let n = std::ffi::CString::new("stack").unwrap();
+            let st = JS_GetPropertyStr(ctx, e, n.as_ptr());
+            let r = if is_undefined(st) || is_null(st) { String::new() } else { format!("\n{}", to_string(ctx, st)) };
+            JS_FreeValue(ctx, st);
+            r
+        } else { String::new() };
         JS_FreeValue(ctx, e);
-        s
+        format!("{s}{extra}")
     }
 }
 
@@ -505,6 +523,13 @@ pub struct PageState {
     console: Vec<String>,
     errors: Vec<String>,
     listeners: HashMap<usize, Vec<JSValue>>,
+    // Per-node JS wrapper objects for style/dataset (cached so writes survive
+    // across property reads on the same element).
+    styles: HashMap<usize, JSValue>,
+    datasets: HashMap<usize, JSValue>,
+    // Stable wrapper identity per DOM node: el.parentNode === document.body
+    // and using elements as Map/WeakMap keys require the same wrapper object.
+    elements: HashMap<usize, JSValue>,
     timers: Vec<(std::time::Instant, JSValue, Vec<JSValue>)>,
     store: HashMap<String, String>,
     auth: Vec<(String, String)>,
@@ -617,6 +642,13 @@ unsafe extern "C" fn interrupt(_rt: *mut c_void, _opaque: *mut c_void) -> c_int 
 }
 
 unsafe fn node_opaque(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> Option<usize> {
+    // The document object is a plain JS object (not a node-class wrapper);
+    // resolve it to the arena root so DOM methods/getters work when invoked
+    // on `document` (e.g. document.removeChild, b.parentNode === document).
+    let is_doc = STATE.try_with(|s| s.borrow().as_ref().map(|st| st.doc_obj == this).unwrap_or(false)).unwrap_or(false);
+    if is_doc {
+        return STATE.try_with(|s| s.borrow().as_ref().map(|st| st.doc().root)).ok().flatten();
+    }
     let cid = STATE.with(|s| s.borrow().as_ref().map(|st| st.element_class))?;
     let p = JS_GetOpaque(this, cid);
     if p.is_null() { return None; }
@@ -784,25 +816,411 @@ unsafe extern "C" fn set_type_attr(ctx: *mut JSContext, this: JSValue, val: JSVa
     if let Some(id) = node_opaque(ctx, this, 0, std::ptr::null()) { let v = to_string(ctx, val); with_state(|st| st.doc_mut().nodes[id].set_attr("type", &v)); }
     UNDEFINED
 }
+unsafe fn call_global(ctx: *mut JSContext, name: &str, args: &[JSValue]) -> JSValue {
+    let g = JS_GetGlobalObject(ctx);
+    let cn = std::ffi::CString::new(name).unwrap();
+    let f = JS_GetPropertyStr(ctx, g, cn.as_ptr());
+    JS_FreeValue(ctx, g);
+    if tag_of(f) != -1 {
+        JS_FreeValue(ctx, f);
+        return UNDEFINED;
+    }
+    let r = JS_Call(ctx, f, UNDEFINED, args.len() as c_int, if args.is_empty() { std::ptr::null() } else { args.as_ptr() });
+    JS_FreeValue(ctx, f);
+    r
+}
+
+unsafe fn make_string_array(ctx: *mut JSContext, vals: &[String]) -> JSValue {
+    let arr = JS_NewArray(ctx);
+    for (i, s) in vals.iter().enumerate() {
+        let v = new_string(ctx, s);
+        JS_SetPropertyUint32(ctx, arr, i as u32, v);
+    }
+    arr
+}
+
+fn node_type_of(doc: &Doc, id: usize) -> i32 {
+    match doc.nodes[id].kind {
+        Kind::Element => 1,
+        Kind::Text => 3,
+        Kind::Comment => 8,
+        Kind::Document => 9,
+    }
+}
+
+fn node_name_of(doc: &Doc, id: usize) -> String {
+    let n = &doc.nodes[id];
+    match n.kind {
+        Kind::Element => n.tag.to_uppercase(),
+        Kind::Text => "#text".into(),
+        Kind::Comment => "#comment".into(),
+        Kind::Document => "#document".into(),
+    }
+}
+
+fn node_by_id(ctx: *mut JSContext, id: Option<usize>) -> JSValue {
+    match id { Some(i) => unsafe { make_element(ctx, i) }, None => new_null() }
+}
+
 unsafe extern "C" fn get_children(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => {
+            let kids: Vec<usize> = with_state(|st| {
+                let doc = st.doc();
+                doc.nodes[id].children.iter().copied().filter(|&c| doc.nodes[c].kind == Kind::Element).collect()
+            });
+            make_array(ctx, &kids)
+        }
+        None => new_null(),
+    }
+}
+unsafe extern "C" fn get_child_nodes(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
     match node_opaque(ctx, this, 0, std::ptr::null()) {
         Some(id) => {
             let kids = with_state(|st| st.doc().nodes[id].children.clone());
             make_array(ctx, &kids)
         }
-        None => UNDEFINED,
+        None => new_null(),
     }
 }
+unsafe extern "C" fn get_parent_node(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => {
+            let (parent, doc_obj, root) = with_state(|st| (st.doc().nodes[id].parent, st.doc_obj, st.doc().root));
+            match parent {
+                Some(p) if p == root => JS_DupValue(ctx, doc_obj),
+                Some(p) => make_element(ctx, p),
+                None => new_null(),
+            }
+        }
+        None => new_null(),
+    }
+}
+unsafe extern "C" fn get_parent_element(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => {
+            let p = with_state(|st| {
+                let doc = st.doc();
+                doc.nodes[id].parent.filter(|&p| doc.nodes[p].kind == Kind::Element)
+            });
+            node_by_id(ctx, p)
+        }
+        None => new_null(),
+    }
+}
+unsafe extern "C" fn get_first_child(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    let c = match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => with_state(|st| st.doc().nodes[id].children.first().copied()),
+        None => None,
+    };
+    node_by_id(ctx, c)
+}
+unsafe extern "C" fn get_last_child(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    let c = match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => with_state(|st| st.doc().nodes[id].children.last().copied()),
+        None => None,
+    };
+    node_by_id(ctx, c)
+}
+fn sibling_of(id: usize, next: bool) -> Option<usize> {
+    with_state(|st| {
+        let doc = st.doc();
+        let p = doc.nodes[id].parent?;
+        let pos = doc.nodes[p].children.iter().position(|&c| c == id)?;
+        if next { doc.nodes[p].children.get(pos + 1).copied() } else if pos > 0 { Some(doc.nodes[p].children[pos - 1]) } else { None }
+    })
+}
+unsafe extern "C" fn get_next_sibling(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    let c = node_opaque(ctx, this, 0, std::ptr::null()).and_then(|id| sibling_of(id, true));
+    node_by_id(ctx, c)
+}
+unsafe extern "C" fn get_previous_sibling(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    let c = node_opaque(ctx, this, 0, std::ptr::null()).and_then(|id| sibling_of(id, false));
+    node_by_id(ctx, c)
+}
+unsafe extern "C" fn get_node_type(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => new_int(with_state(|st| node_type_of(st.doc(), id))),
+        None => new_int(0),
+    }
+}
+unsafe extern "C" fn get_node_name(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => { let n = with_state(|st| node_name_of(st.doc(), id)); new_string(ctx, &n) }
+        None => new_string(ctx, ""),
+    }
+}
+unsafe extern "C" fn get_node_value(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => {
+            let v = with_state(|st| match st.doc().nodes[id].kind { Kind::Text | Kind::Comment => Some(st.doc().nodes[id].data.clone()), _ => None });
+            match v { Some(s) => new_string(ctx, &s), None => new_null() }
+        }
+        None => new_null(),
+    }
+}
+unsafe extern "C" fn set_node_value(ctx: *mut JSContext, this: JSValue, val: JSValue) -> JSValue {
+    if let Some(id) = node_opaque(ctx, this, 0, std::ptr::null()) {
+        let s = to_string(ctx, val);
+        with_state(|st| {
+            let doc = st.doc_mut();
+            if matches!(doc.nodes[id].kind, Kind::Text | Kind::Comment) { doc.nodes[id].data = s; }
+        });
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn get_inner_text(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => { let t = with_state(|st| st.doc().text_content(id)); new_string(ctx, &t) }
+        None => new_string(ctx, ""),
+    }
+}
+unsafe extern "C" fn set_inner_text(ctx: *mut JSContext, this: JSValue, val: JSValue) -> JSValue {
+    if let Some(id) = node_opaque(ctx, this, 0, std::ptr::null()) {
+        let t = to_string(ctx, val);
+        with_state(|st| st.doc_mut().set_text(id, &t));
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn get_outer_html(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => { let s = with_state(|st| st.doc().serialize(id)); new_string(ctx, &s) }
+        None => new_string(ctx, ""),
+    }
+}
+unsafe extern "C" fn has_attribute(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return new_bool(false); }
+    let name = to_string(ctx, *argv);
+    match node_opaque(ctx, this, argc, argv) {
+        Some(id) => new_bool(with_state(|st| st.doc().nodes[id].attr(&name).is_some())),
+        None => new_bool(false),
+    }
+}
+unsafe extern "C" fn remove_attribute(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 1 {
+        let name = to_string(ctx, *argv);
+        if let Some(id) = node_opaque(ctx, this, argc, argv) {
+            with_state(|st| st.doc_mut().nodes[id].attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(&name)));
+        }
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn elem_attr_names(ctx: *mut JSContext, this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    match node_opaque(ctx, this, 0, std::ptr::null()) {
+        Some(id) => { let names: Vec<String> = with_state(|st| st.doc().nodes[id].attrs.iter().map(|(k, _)| k.clone()).collect()); make_string_array(ctx, &names) }
+        None => make_string_array(ctx, &[]),
+    }
+}
+unsafe fn tag_and_class_hits(scope: usize, tag: Option<&str>, class: Option<&str>) -> Vec<usize> {
+    with_state(|st| {
+        let doc = st.doc();
+        doc.walk(scope).into_iter().filter(|&id| {
+            if doc.nodes[id].kind != Kind::Element { return false; }
+            if let Some(t) = tag {
+                if t != "*" && !t.eq_ignore_ascii_case(&doc.nodes[id].tag) { return false; }
+            }
+            if let Some(c) = class {
+                if !doc.nodes[id].class_list().contains(&c) { return false; }
+            }
+            true
+        }).collect()
+    })
+}
+unsafe extern "C" fn elem_get_elements_by_tag_name(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return make_array(ctx, &[]); }
+    let tag = to_string(ctx, *argv);
+    match node_opaque(ctx, this, argc, argv) {
+        Some(id) => { let hits = tag_and_class_hits(id, Some(&tag), None); make_array(ctx, &hits) }
+        None => make_array(ctx, &[]),
+    }
+}
+unsafe extern "C" fn elem_get_elements_by_class_name(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return make_array(ctx, &[]); }
+    let class = to_string(ctx, *argv);
+    match node_opaque(ctx, this, argc, argv) {
+        Some(id) => { let hits = tag_and_class_hits(id, None, Some(&class)); make_array(ctx, &hits) }
+        None => make_array(ctx, &[]),
+    }
+}
+unsafe extern "C" fn doc_get_elements_by_tag_name(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return make_array(ctx, &[]); }
+    let tag = to_string(ctx, *argv);
+    let root = with_state(|st| st.doc().root);
+    let hits = tag_and_class_hits(root, Some(&tag), None);
+    make_array(ctx, &hits)
+}
+unsafe extern "C" fn doc_get_elements_by_class_name(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return make_array(ctx, &[]); }
+    let class = to_string(ctx, *argv);
+    let root = with_state(|st| st.doc().root);
+    let hits = tag_and_class_hits(root, None, Some(&class));
+    make_array(ctx, &hits)
+}
+unsafe extern "C" fn doc_get_elements_by_name(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return make_array(ctx, &[]); }
+    let name = to_string(ctx, *argv);
+    let hits: Vec<usize> = with_state(|st| {
+        let doc = st.doc();
+        doc.walk(doc.root).into_iter().filter(|&id| doc.nodes[id].kind == Kind::Element && doc.nodes[id].attr("name") == Some(name.as_str())).collect()
+    });
+    make_array(ctx, &hits)
+}
+unsafe extern "C" fn elem_contains(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    let (Some(id), Some(other)) = (node_opaque(ctx, this, argc, argv), if argc >= 1 { node_opaque(ctx, *argv, argc, argv) } else { None }) else { return new_bool(false); };
+    let inside = with_state(|st| {
+        let doc = st.doc();
+        let mut cur = Some(other);
+        while let Some(c) = cur { if c == id { return true; } cur = doc.nodes[c].parent; }
+        false
+    });
+    new_bool(inside)
+}
+unsafe extern "C" fn elem_matches(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return new_bool(false); }
+    let sel = to_string(ctx, *argv);
+    match node_opaque(ctx, this, argc, argv) {
+        Some(id) => { let ok = with_state(|st| st.doc().query_all(&sel, id).contains(&id)); new_bool(ok) }
+        None => new_bool(false),
+    }
+}
+unsafe extern "C" fn elem_closest(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return new_null(); }
+    let sel = to_string(ctx, *argv);
+    let Some(start) = node_opaque(ctx, this, argc, argv) else { return new_null(); };
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        if with_state(|st| st.doc().nodes[id].kind == Kind::Element && st.doc().query_all(&sel, id).contains(&id)) {
+            return make_element(ctx, id);
+        }
+        cur = with_state(|st| st.doc().nodes[id].parent);
+    }
+    new_null()
+}
+unsafe extern "C" fn elem_get_bounding_rect(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    call_global(ctx, "__dixieMakeRect", &[])
+}
+unsafe extern "C" fn elem_focus(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue { let _ = ctx; UNDEFINED }
+unsafe extern "C" fn elem_dispatch_event(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 1 {
+        let ev = *argv;
+        let ty = {
+            let cn = std::ffi::CString::new("type").unwrap();
+            let v = JS_GetPropertyStr(ctx, ev, cn.as_ptr());
+            let t = to_string(ctx, v);
+            JS_FreeValue(ctx, v);
+            t
+        };
+        if let Some(id) = node_opaque(ctx, this, argc, argv) {
+            if ty == "click" { dispatch_click(ctx, id); }
+        }
+    }
+    new_bool(true)
+}
+unsafe extern "C" fn elem_insert_before(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 1 {
+        let new_id = node_opaque(ctx, *argv, argc, argv);
+        let ref_id = if argc >= 2 { node_opaque(ctx, *argv.add(1), argc, argv) } else { None };
+        if let (Some(parent), Some(child)) = (node_opaque(ctx, this, argc, argv), new_id) {
+            with_state(|st| {
+                let doc = st.doc_mut();
+                doc.detach(child);
+                let pos = ref_id.and_then(|r| doc.nodes[parent].children.iter().position(|&c| c == r));
+                match pos {
+                    Some(p) => { doc.nodes[child].parent = Some(parent); doc.nodes[parent].children.insert(p, child); }
+                    None => doc.append_child(child, parent),
+                }
+            });
+        }
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn elem_replace_child(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 2 {
+        let new_id = node_opaque(ctx, *argv, argc, argv);
+        let old_id = node_opaque(ctx, *argv.add(1), argc, argv);
+        if let (Some(parent), Some(child), Some(old)) = (node_opaque(ctx, this, argc, argv), new_id, old_id) {
+            with_state(|st| {
+                let doc = st.doc_mut();
+                doc.detach(child);
+                let pos = doc.nodes[parent].children.iter().position(|&c| c == old);
+                doc.detach(old);
+                match pos {
+                    Some(p) => { doc.nodes[child].parent = Some(parent); let idx = p.min(doc.nodes[parent].children.len()); doc.nodes[parent].children.insert(idx, child); }
+                    None => doc.append_child(child, parent),
+                }
+            });
+        }
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn get_style(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    let Some(id) = node_opaque(ctx, this, argc, argv) else { return new_null(); };
+    if let Some(v) = with_state(|st| st.styles.get(&id).copied()) { return JS_DupValue(ctx, v); }
+    let created = call_global(ctx, "__dixieMakeStyle", &[]);
+    if tag_of(created) != -1 { return created; }
+    with_state(|st| { st.styles.insert(id, JS_DupValue(ctx, created)); });
+    created
+}
+unsafe extern "C" fn get_dataset(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    let Some(id) = node_opaque(ctx, this, argc, argv) else { return new_null(); };
+    if let Some(v) = with_state(|st| st.datasets.get(&id).copied()) { return JS_DupValue(ctx, v); }
+    let created = call_global(ctx, "__dixieMakeDataset", &[this]);
+    if tag_of(created) != -1 { return created; }
+    with_state(|st| { st.datasets.insert(id, JS_DupValue(ctx, created)); });
+    created
+}
+unsafe extern "C" fn get_class_list(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 0 && node_opaque(ctx, this, argc, argv).is_none() { return new_null(); }
+    call_global(ctx, "__dixieMakeClassList", &[this])
+}
+unsafe extern "C" fn doc_create_comment(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    let text = if argc >= 1 { to_string(ctx, *argv) } else { String::new() };
+    let id = with_state(|st| {
+        let r = st.doc().root;
+        let doc = st.doc_mut();
+        let nid = doc.nodes.len();
+        doc.push_pub(crate::dom::Node { kind: Kind::Comment, tag: String::new(), attrs: vec![], children: vec![], parent: None, data: text }, r);
+        nid
+    });
+    make_element(ctx, id)
+}
+unsafe extern "C" fn doc_get_cookie(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
+    new_string(ctx, "")
+}
+unsafe extern "C" fn doc_get_ready_state(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue { new_string(ctx, "complete") }
+unsafe extern "C" fn doc_get_default_view(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue { JS_GetGlobalObject(ctx) }
+unsafe extern "C" fn doc_get_current_script(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue { let _ = ctx; new_null() }
 
 unsafe fn make_element(ctx: *mut JSContext, node_id: usize) -> JSValue {
+    let cached = STATE.try_with(|s| {
+        s.try_borrow().ok().and_then(|b| b.as_ref().and_then(|st| st.elements.get(&node_id).copied()))
+    }).ok().flatten();
+    if let Some(v) = cached {
+        return JS_DupValue(ctx, v);
+    }
     let cid = STATE.with(|s| s.borrow().as_ref().map(|st| st.element_class).unwrap_or(0));
     let obj = JS_NewObjectClass(ctx, cid as c_int);
     JS_SetOpaque(obj, Box::into_raw(Box::new(node_id)) as *mut c_void);
     define_getset(ctx, obj, "tagName", get_tag_name, None);
+    define_getset(ctx, obj, "nodeName", get_node_name, None);
+    define_getset(ctx, obj, "nodeType", get_node_type, None);
+    define_getset(ctx, obj, "nodeValue", get_node_value, Some(set_node_value));
     define_getset(ctx, obj, "textContent", get_text_content, Some(set_text_content));
+    define_getset(ctx, obj, "innerText", get_inner_text, Some(set_inner_text));
     define_getset(ctx, obj, "innerHTML", get_inner_html, Some(set_inner_html));
+    define_getset(ctx, obj, "outerHTML", get_outer_html, None);
     define_getset(ctx, obj, "className", get_class_name, Some(set_class_name));
     define_getset(ctx, obj, "id", get_id_prop, Some(set_id_prop));
+    define_getset(ctx, obj, "style", get_style, None);
+    define_getset(ctx, obj, "dataset", get_dataset, None);
+    define_getset(ctx, obj, "classList", get_class_list, None);
+    define_getset(ctx, obj, "parentNode", get_parent_node, None);
+    define_getset(ctx, obj, "parentElement", get_parent_element, None);
+    define_getset(ctx, obj, "firstChild", get_first_child, None);
+    define_getset(ctx, obj, "lastChild", get_last_child, None);
+    define_getset(ctx, obj, "nextSibling", get_next_sibling, None);
+    define_getset(ctx, obj, "previousSibling", get_previous_sibling, None);
+    define_getset(ctx, obj, "childNodes", get_child_nodes, None);
     // src/type as attribute-backed properties: injection-heavy pages do
     // `script.src = url` / `script.type = "module"` instead of setAttribute
     define_getset(ctx, obj, "src", get_src, Some(set_src));
@@ -810,13 +1228,33 @@ unsafe fn make_element(ctx: *mut JSContext, node_id: usize) -> JSValue {
     define_getset(ctx, obj, "children", get_children, None);
     set_fn(ctx, obj, "getAttribute", elem_get_attr, 1);
     set_fn(ctx, obj, "setAttribute", elem_set_attr, 2);
+    set_fn(ctx, obj, "removeAttribute", remove_attribute, 1);
+    set_fn(ctx, obj, "hasAttribute", has_attribute, 1);
+    set_fn(ctx, obj, "__dixieAttrNames", elem_attr_names, 0);
     set_fn(ctx, obj, "appendChild", elem_append_child, 1);
-    set_fn(ctx, obj, "removeChild", elem_remove, 1);
+    set_fn(ctx, obj, "removeChild", elem_remove_child, 1);
     set_fn(ctx, obj, "remove", elem_remove, 0);
+    set_fn(ctx, obj, "insertBefore", elem_insert_before, 2);
+    set_fn(ctx, obj, "replaceChild", elem_replace_child, 2);
     set_fn(ctx, obj, "querySelectorAll", elem_query_all, 1);
     set_fn(ctx, obj, "querySelector", elem_query_one, 1);
+    set_fn(ctx, obj, "getElementsByTagName", elem_get_elements_by_tag_name, 1);
+    set_fn(ctx, obj, "getElementsByClassName", elem_get_elements_by_class_name, 1);
     set_fn(ctx, obj, "addEventListener", elem_add_event, 2);
+    set_fn(ctx, obj, "removeEventListener", elem_remove_event, 2);
     set_fn(ctx, obj, "click", elem_click, 0);
+    set_fn(ctx, obj, "contains", elem_contains, 1);
+    set_fn(ctx, obj, "matches", elem_matches, 1);
+    set_fn(ctx, obj, "closest", elem_closest, 1);
+    set_fn(ctx, obj, "getBoundingClientRect", elem_get_bounding_rect, 0);
+    set_fn(ctx, obj, "focus", elem_focus, 0);
+    set_fn(ctx, obj, "blur", elem_focus, 0);
+    set_fn(ctx, obj, "dispatchEvent", elem_dispatch_event, 1);
+    STATE.with(|s| {
+        if let Ok(mut b) = s.try_borrow_mut() {
+            if let Some(st) = b.as_mut() { st.elements.insert(node_id, JS_DupValue(ctx, obj)); }
+        }
+    });
     obj
 }
 
@@ -837,7 +1275,7 @@ unsafe extern "C" fn elem_get_attr(ctx: *mut JSContext, this: JSValue, argc: c_i
     match node_opaque(ctx, this, argc, argv) {
         Some(id) => {
             let v = with_state(|st| st.doc().nodes[id].attr(&name).map(|s| s.to_string()));
-            match v { Some(s) => new_string(ctx, &s), None => UNDEFINED }
+            match v { Some(s) => new_string(ctx, &s), None => new_null() }
         }
         None => UNDEFINED,
     }
@@ -870,6 +1308,15 @@ unsafe extern "C" fn elem_remove(ctx: *mut JSContext, this: JSValue, argc: c_int
     if let Some(id) = node_opaque(ctx, this, argc, argv) { with_state(|st| st.doc_mut().detach(id)); }
     UNDEFINED
 }
+unsafe extern "C" fn elem_remove_child(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    // removeChild(child) detaches the argument; Element.remove() detaches this.
+    if argc >= 1 {
+        if let Some(child) = node_opaque(ctx, *argv, argc, argv) {
+            with_state(|st| st.doc_mut().detach(child));
+        }
+    }
+    UNDEFINED
+}
 unsafe extern "C" fn elem_query_all(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
     if argc < 1 { return make_array(ctx, &[]); }
     let sel = to_string(ctx, *argv);
@@ -884,7 +1331,7 @@ unsafe extern "C" fn elem_query_one(ctx: *mut JSContext, this: JSValue, argc: c_
     match node_opaque(ctx, this, argc, argv) {
         Some(id) => {
             let hits = with_state(|st| st.doc().query_all(&sel, id));
-            match hits.first() { Some(&h) => make_element(ctx, h), None => UNDEFINED }
+            match hits.first() { Some(&h) => make_element(ctx, h), None => new_null() }
         }
         None => UNDEFINED,
     }
@@ -896,6 +1343,22 @@ unsafe extern "C" fn elem_add_event(ctx: *mut JSContext, this: JSValue, argc: c_
             let _ = ty; // single bucket per node for the slice (click is the wired event)
             let f = JS_DupValue(ctx, *argv.add(1));
             with_state(|st| st.listeners.entry(id).or_default().push(f));
+        }
+    }
+    UNDEFINED
+}
+unsafe extern "C" fn elem_remove_event(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc >= 2 {
+        if let Some(id) = node_opaque(ctx, this, argc, argv) {
+            let want = *argv.add(1);
+            with_state(|st| {
+                if let Some(v) = st.listeners.get_mut(&id) {
+                    if let Some(pos) = v.iter().position(|&x| x == want) {
+                        let removed = v.remove(pos);
+                        JS_FreeValue(ctx, removed);
+                    }
+                }
+            });
         }
     }
     UNDEFINED
@@ -1057,6 +1520,20 @@ unsafe fn dispatch_doc_win_level(ctx: *mut JSContext, typ: &str, ev: JSValue) {
     JS_FreeValue(ctx, g);
 }
 
+/// Fire DOMContentLoaded then window load after the collected page scripts
+/// have run (before actions/timers), so frameworks that defer boot work to
+/// those events are not left waiting forever.
+unsafe fn fire_lifecycle_events(ctx: *mut JSContext) {
+    let doc_obj = with_state(|st| st.doc_obj);
+    let g = JS_GetGlobalObject(ctx);
+    for (typ, target) in [("DOMContentLoaded", doc_obj), ("load", g)] {
+        let ev = make_event(ctx, typ, target, None);
+        dispatch_doc_win_level(ctx, typ, ev);
+        JS_FreeValue(ctx, ev);
+    }
+    JS_FreeValue(ctx, g);
+}
+
 unsafe fn dispatch_scroll(ctx: *mut JSContext) {
     let doc_obj = with_state(|st| st.doc_obj);
     let ev = make_event(ctx, "scroll", doc_obj, None);
@@ -1077,7 +1554,7 @@ unsafe fn dispatch_keydown(ctx: *mut JSContext, key: &str) {
 unsafe extern "C" fn doc_get_head(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
     match with_state(|st| st.doc().find_first("head")) {
         Some(id) => make_element(ctx, id),
-        None => UNDEFINED,
+        None => new_null(),
     }
 }
 unsafe extern "C" fn console_log(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
@@ -1113,7 +1590,7 @@ unsafe extern "C" fn doc_get_by_id(ctx: *mut JSContext, _this: JSValue, argc: c_
     let idv = to_string(ctx, *argv);
     match with_state(|st| st.doc().find_by_id(&idv)) {
         Some(id) => make_element(ctx, id),
-        None => UNDEFINED,
+        None => new_null(),
     }
 }
 unsafe extern "C" fn doc_query_all(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
@@ -1126,7 +1603,7 @@ unsafe extern "C" fn doc_query_one(ctx: *mut JSContext, _this: JSValue, argc: c_
     if argc < 1 { return UNDEFINED; }
     let sel = to_string(ctx, *argv);
     let hits = with_state(|st| st.doc().query_all(&sel, st.doc().root));
-    match hits.first() { Some(&h) => make_element(ctx, h), None => UNDEFINED }
+    match hits.first() { Some(&h) => make_element(ctx, h), None => new_null() }
 }
 unsafe extern "C" fn doc_create_element(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
     if argc < 1 { return UNDEFINED; }
@@ -1153,7 +1630,7 @@ unsafe extern "C" fn doc_set_title(ctx: *mut JSContext, _this: JSValue, val: JSV
 unsafe extern "C" fn doc_get_body(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
     match with_state(|st| st.doc().body()) {
         Some(id) => make_element(ctx, id),
-        None => UNDEFINED,
+        None => new_null(),
     }
 }
 unsafe extern "C" fn doc_get_root_el(ctx: *mut JSContext, _this: JSValue, _argc: c_int, _argv: *const JSValue) -> JSValue {
@@ -1589,21 +2066,7 @@ fn set_fn(ctx: *mut JSContext, obj: JSValue, name: &str, func: JSCFunction, len:
     }
 }
 
-const INIT_SCRIPT: &str = r#"
-globalThis.window = globalThis;
-globalThis.__dixieTimers = [];
-class __Resp { constructor(j){ this.ok=j.ok; this.status=j.status; this.url=j.url; this._body=j.body||''; }
-  async text(){ return this._body; } async json(){ return JSON.parse(this._body); } }
-globalThis.fetch = function(u, o){ return globalThis.__dixieFetchAsync(String(u), o||{}).then(raw=>{ const j = JSON.parse(raw); if (j.error) throw new Error(j.error); return new __Resp(j); }); };
-globalThis.localStorage = { getItem:k=>globalThis.__storeGet(String(k)) ?? null,
-  setItem:(k,v)=>{globalThis.__storeSet(String(k),String(v));}, removeItem:k=>globalThis.__storeRemove(String(k)), clear:()=>{} };
-globalThis.sessionStorage = globalThis.localStorage;
-globalThis.XMLHttpRequest = class { open(m,u){this._u=u;} setRequestHeader(){} send(){ this.status=200; this.responseText=''; if(this.onreadystatechange) this.onreadystatechange(); if(this.onload) this.onload(); } };
-globalThis.MessageChannel = class { constructor(){ const ch={}; this.port1={postMessage:(m)=>{ setTimeout(()=>{ if(ch.onmessage) ch.onmessage({data:m}); },0); }}; this.port2={postMessage:(m)=>{ setTimeout(()=>{ if(this.port1.onmessage) this.port1.onmessage({data:m}); },0); }}; this.port1._ch=ch; } };
-globalThis.ResizeObserver = class { observe(){} unobserve(){} disconnect(){} };
-globalThis.IntersectionObserver = class { constructor(cb){ this._cb=cb; } observe(el){ if(this._cb) this._cb([{isIntersecting:true,target:el,intersectionRatio:1}], this); } unobserve(){} disconnect(){} };
-globalThis.__dixieMakeEvent = function(type, target, key){ return { type, target, bubbles:true, cancelable:true, defaultPrevented:false, __stopped:false, key, preventDefault(){ this.defaultPrevented=true; }, stopPropagation(){ this.__stopped=true; } }; };
-"#;
+const INIT_SCRIPT: &str = include_str!("js_init.js");
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -1707,6 +2170,9 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 console: vec![],
                 errors: vec![],
                 listeners: HashMap::new(),
+                styles: HashMap::new(),
+                datasets: HashMap::new(),
+                elements: HashMap::new(),
                 timers: vec![],
                 store: seed_store,
                 auth: opts.auth.clone(),
@@ -1769,10 +2235,30 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         }
         let loc = JS_NewObject(ctx);
         {
-            let href = std::ffi::CString::new("href").unwrap();
-            JS_SetPropertyStr(ctx, loc, href.as_ptr(), new_string(ctx, base_url));
+            let mut set = |k: &str, v: JSValue| {
+                let n = std::ffi::CString::new(k).unwrap();
+                JS_SetPropertyStr(ctx, loc, n.as_ptr(), v);
+            };
+            set("href", new_string(ctx, base_url));
+            if let Ok(u) = net::parse_url(base_url) {
+                let default_port = (u.scheme == "https" && u.port == 443) || (u.scheme == "http" && u.port == 80);
+                let hostport = if u.explicit_port || !default_port { format!("{}:{}", u.host, u.port) } else { u.host.clone() };
+                let origin = if u.explicit_port || !default_port { format!("{}://{}:{}", u.scheme, u.host, u.port) } else { format!("{}://{}", u.scheme, u.host) };
+                let (pathname, search) = match u.path_query.split_once('?') { Some((p, q)) => (p.to_string(), format!("?{q}")), None => (u.path_query.clone(), String::new()) };
+                let hash = base_url.find('#').map(|i| base_url[i..].to_string()).unwrap_or_default();
+                set("origin", new_string(ctx, &origin));
+                set("protocol", new_string(ctx, &format!("{}:", u.scheme)));
+                set("host", new_string(ctx, &hostport));
+                set("hostname", new_string(ctx, &u.host));
+                let port_s = if u.explicit_port || !default_port { u.port.to_string() } else { String::new() };
+                set("port", new_string(ctx, &port_s));
+                set("pathname", new_string(ctx, &pathname));
+                set("search", new_string(ctx, &search));
+                set("hash", new_string(ctx, &hash));
+                set("domain", new_string(ctx, &u.host));
+            }
             let n = std::ffi::CString::new("location").unwrap();
-            JS_SetPropertyStr(ctx, global, n.as_ptr(), loc);
+            JS_SetPropertyStr(ctx, global, n.as_ptr(), JS_DupValue(ctx, loc));
         }
         // document
         let document = JS_NewObject(ctx);
@@ -1782,11 +2268,42 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         define_getset(ctx, document, "head", doc_get_head, None);
         set_fn(ctx, document, "querySelectorAll", doc_query_all, 1);
         set_fn(ctx, document, "querySelector", doc_query_one, 1);
+        set_fn(ctx, document, "getElementsByTagName", doc_get_elements_by_tag_name, 1);
+        set_fn(ctx, document, "getElementsByClassName", doc_get_elements_by_class_name, 1);
+        set_fn(ctx, document, "getElementsByName", doc_get_elements_by_name, 1);
         set_fn(ctx, document, "createElement", doc_create_element, 1);
         set_fn(ctx, document, "createTextNode", doc_create_text, 1);
+        set_fn(ctx, document, "createComment", doc_create_comment, 1);
+        set_fn(ctx, document, "appendChild", elem_append_child, 1);
+        set_fn(ctx, document, "removeChild", elem_remove_child, 1);
+        set_fn(ctx, document, "insertBefore", elem_insert_before, 2);
+        set_fn(ctx, document, "replaceChild", elem_replace_child, 2);
+        set_fn(ctx, document, "contains", elem_contains, 1);
+        define_getset(ctx, document, "nodeType", get_node_type, None);
+        define_getset(ctx, document, "nodeName", get_node_name, None);
+        define_getset(ctx, document, "childNodes", get_child_nodes, None);
+        define_getset(ctx, document, "children", get_children, None);
+        define_getset(ctx, document, "firstChild", get_first_child, None);
+        define_getset(ctx, document, "lastChild", get_last_child, None);
         define_getset(ctx, document, "title", doc_get_title, Some(doc_set_title));
         define_getset(ctx, document, "body", doc_get_body, None);
         define_getset(ctx, document, "documentElement", doc_get_root_el, None);
+        define_getset(ctx, document, "cookie", doc_get_cookie, None);
+        define_getset(ctx, document, "readyState", doc_get_ready_state, None);
+        define_getset(ctx, document, "defaultView", doc_get_default_view, None);
+        define_getset(ctx, document, "currentScript", doc_get_current_script, None);
+        {
+            let n = std::ffi::CString::new("location").unwrap();
+            JS_SetPropertyStr(ctx, document, n.as_ptr(), loc);
+        }
+        {
+            let n = std::ffi::CString::new("URL").unwrap();
+            JS_SetPropertyStr(ctx, document, n.as_ptr(), new_string(ctx, base_url));
+            let n = std::ffi::CString::new("documentURI").unwrap();
+            JS_SetPropertyStr(ctx, document, n.as_ptr(), new_string(ctx, base_url));
+            let n = std::ffi::CString::new("referrer").unwrap();
+            JS_SetPropertyStr(ctx, document, n.as_ptr(), new_string(ctx, ""));
+        }
         with_state(|st| st.doc_obj = JS_DupValue(ctx, document));
         {
             let n = std::ffi::CString::new("document").unwrap();
@@ -1799,6 +2316,19 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         let init_r = eval_code(ctx, INIT_SCRIPT);
         if is_error(ctx, init_r) { let e = exception_string(ctx); with_state(|st| st.errors.push(format!("init: {e}"))); }
         JS_FreeValue(ctx, init_r);
+        // Wire the JS HTMLElement prototype onto our JSClass so wrapper objects
+        // satisfy `instanceof HTMLElement/Element/Node` and inherit methods.
+        {
+            let g = JS_GetGlobalObject(ctx);
+            let pn = std::ffi::CString::new("__dixieElementProto").unwrap();
+            let proto = JS_GetPropertyStr(ctx, g, pn.as_ptr());
+            JS_FreeValue(ctx, g);
+            if !is_undefined(proto) && !is_null(proto) {
+                JS_SetClassProto(ctx, class_id, proto);
+            } else {
+                JS_FreeValue(ctx, proto);
+            }
+        }
         let t_setup = t_phase0.elapsed().as_millis();
         let t_eval_start = Instant::now();
 
@@ -1829,6 +2359,8 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
             pump_microtasks_and_sweep(ctx, rt);
             drain_fetch_jobs(ctx, rt, false, None);
         }
+        fire_lifecycle_events(ctx);
+        pump_microtasks_and_sweep(ctx, rt);
 
         let t_eval = t_eval_start.elapsed().as_millis();
         let t_actions_start = Instant::now();
@@ -1987,6 +2519,9 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
                 for (_, vec) in st.listeners.drain() { vals.extend(vec); }
                 for (_, vec) in st.doc_listeners.drain() { vals.extend(vec); }
                 for (_, vec) in st.win_listeners.drain() { vals.extend(vec); }
+                for (_, v) in st.styles.drain() { vals.push(v); }
+                for (_, v) in st.datasets.drain() { vals.push(v); }
+                for (_, v) in st.elements.drain() { vals.push(v); }
                 vals.push(st.doc_obj);
                 for (_, (resolve, reject)) in st.fetch_jobs.drain() { vals.push(resolve); vals.push(reject); }
                 for q in st.fetch_queue.drain(..) { vals.push(q.resolve); vals.push(q.reject); }
@@ -2475,5 +3010,92 @@ mod tests {
         let scripts = vec![(code.to_string(), "<inline>".to_string())];
         let _out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
         assert_eq!(doc.title(), "base");
+    }
+
+    #[test]
+    fn weakmap_primitive_lookup_is_safe() {
+        // Castlery exit-139 regression: WeakMap.has/get(primitive) on a
+        // non-empty WeakMap (bucket collision) dereferenced the raw number
+        // as a JSObject pointer in vendored QuickJS. Must return false /
+        // undefined and never crash.
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"out\">x</div></body></html>");
+        let code = "var wm=new WeakMap(); var objs=[]; for(var i=0;i<200;i++){var o={}; objs.push(o); wm.set(o,i);} var ws=new WeakSet(); for(var j=0;j<200;j++){ws.add({});} document.getElementById('out').textContent=String(wm.has(123))+','+String(wm.get(123))+','+String(ws.has('x'));";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
+        assert_eq!(out.failed, 0, "errors: {:?}", out.errors);
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        assert_eq!(doc.text_content(doc.root).trim(), "false,undefined,false");
+    }
+
+    #[test]
+    fn browser_globals_and_dom_compat() {
+        let mut doc = crate::dom::parse_html("<html><head><title>t</title></head><body><div id=\"product\" data-sku=\"AS-1\"><span class=\"price\">$0</span></div></body></html>");
+        let code = r#"
+var results=[];
+function ck(n,c){results.push(n+'='+(c?'1':'0'));}
+ck('self', self === window && self === globalThis);
+ck('performance', typeof performance.now() === 'number' && performance.now() >= 0);
+ck('intl', new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(1234.5) === '$1,234.50');
+ck('btoa', btoa('hello') === 'aGVsbG8=' && atob('aGVsbG8=') === 'hello');
+var el=document.getElementById('product');
+ck('ctor', el instanceof HTMLElement && el instanceof Element && el instanceof Node && document.body instanceof HTMLElement);
+ck('node', el.nodeType === Node.ELEMENT_NODE && el.tagName === 'DIV');
+ck('identity', el.parentNode === document.body && document.getElementById('product') === el);
+ck('style', (el.style.position='absolute', el.style.position === 'absolute'));
+ck('classList', (el.classList.add('active'), el.classList.contains('active') && el.getAttribute('class').indexOf('active') >= 0));
+ck('dataset', el.dataset.sku === 'AS-1');
+ck('removeChild', (function(){var p=document.createElement('p');p.id='tmp';document.body.appendChild(p);var ok=document.getElementById('tmp')===p && p.parentNode===document.body;p.parentNode.removeChild(p);return ok && document.getElementById('tmp')===null;})());
+ck('url', new URL('/a?b=1', location.href).searchParams.get('b') === '1');
+ck('storage', (localStorage.setItem('k','v'), localStorage.getItem('k') === 'v'));
+ck('raf', typeof requestAnimationFrame === 'function');
+ck('segmenter', typeof Intl.Segmenter === 'function');
+ck('jsonType', document.getElementById('data') !== null);
+el.setAttribute('data-result', results.join(' '));
+document.querySelector('span.price').textContent = new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(1234.5);
+"#;
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/product", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
+        assert_eq!(out.failed, 0, "errors: {:?}", out.errors);
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        let product = doc.find_first("div").unwrap();
+        let res = doc.nodes[product].attr("data-result").unwrap_or("").to_string();
+        for token in ["self=1","performance=1","intl=1","btoa=1","ctor=1","node=1","identity=1","style=1","classList=1","dataset=1","removeChild=1","url=1","storage=1","raf=1","segmenter=1"] {
+            assert!(res.contains(token), "missing {token} in {res}");
+        }
+        assert!(doc.text_content(doc.root).contains("$1,234.50"), "price not rendered: {}", doc.text_content(doc.root));
+    }
+
+    #[test]
+    fn data_script_type_not_executed_by_sweep() {
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"out\">clean</div></body></html>");
+        let code = "var s=document.createElement('script'); s.setAttribute('type','application/json'); s.textContent=\"document.getElementById('out').textContent='BAD'\"; document.body.appendChild(s);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        assert_eq!(doc.text_content(doc.root).trim(), "clean");
+    }
+
+    #[test]
+    fn canceled_timer_skipped_raf_and_microtask_run() {
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"out\">x</div></body></html>");
+        let code = "var hits=[]; var tid=setTimeout(function(){hits.push('bad');},0); clearTimeout(tid); requestAnimationFrame(function(ts){hits.push('raf:'+typeof ts);}); queueMicrotask(function(){hits.push('micro');}); setTimeout(function(){document.getElementById('out').textContent=hits.slice().sort().join(',');},100);";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        let txt = doc.text_content(doc.root);
+        assert!(txt.contains("micro") && txt.contains("raf:number"), "got: {txt}");
+        assert!(!txt.contains("bad"), "cleared timer ran, got: {txt}");
+    }
+
+    #[test]
+    fn lifecycle_events_fire_after_scripts() {
+        let mut doc = crate::dom::parse_html("<html><head><title>base</title></head><body><div id=\"out\">x</div></body></html>");
+        let code = "globalThis.__x='ok'; document.addEventListener('DOMContentLoaded', function(){ document.title='dcl:'+globalThis.__x; }); window.addEventListener('load', function(){ document.getElementById('out').textContent='loaded'; });";
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2000, allow_private: false, actions: vec![], auth: vec![] });
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        assert_eq!(doc.title(), "dcl:ok");
+        let out_id = doc.find_by_id("out").expect("out");
+        assert_eq!(doc.text_content(out_id).trim(), "loaded");
     }
 }

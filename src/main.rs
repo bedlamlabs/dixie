@@ -535,6 +535,9 @@ struct Loaded {
     console: Vec<String>,
     scripts_executed: usize,
     scripts_failed: usize,
+    /// Main-document HTTP status (0 for non-HTTP inputs).
+    http_status: u16,
+    retry_after_s: Option<u64>,
     render_ms: u64,
     parse_ms: u64,
     auth: Vec<(String, String)>,
@@ -756,6 +759,17 @@ struct SpecState {
     deferred_first: bool,
 }
 
+/// HTML script types the engine actually executes: JS MIME types, the
+/// module type, or no type at all. JSON/importmap/template/plain blocks are
+/// data, not code, and must never be evaluated as JavaScript.
+fn script_type_executable(typ: &str) -> bool {
+    let t = typ.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    t.is_empty() || t == "module" || matches!(t.as_str(),
+        "text/javascript" | "application/javascript" | "text/ecmascript" |
+        "application/ecmascript" | "application/x-javascript" |
+        "text/jscript" | "text/livescript")
+}
+
 fn origin_of(u: &str) -> String {
     // Parsed scheme/host/effective-port (dx1/dx2 minor): equivalent
     // spellings (case, default port) compare equal.
@@ -831,7 +845,7 @@ impl SpecState {
         let (src, typ) = parse_script_tag(tag);
         let Some(src) = src else { return; };
         let typ = typ.unwrap_or_default();
-        if typ.contains("json") || typ.contains("template") { return; }
+        if !script_type_executable(&typ) { return; }
         if src.trim().to_lowercase().starts_with("data:") { return; }
         // Cap check BEFORE inserting into seen (seen must stay bounded too).
         if self.stopped { return; }
@@ -935,6 +949,8 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
     // Per-host credentials resolved for this top-level URL (auth.conf /
     // --token); minted login tokens may hit the network here.
     let resolved_auth = resolve_auth(o, input);
+    let mut http_status: u16 = 0;
+    let mut retry_after_s: Option<u64> = None;
     let (html, final_url) = if input.starts_with("data:") {
         let h = decode_data_url(input)?;
         (h, input.to_string())
@@ -968,6 +984,8 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         }
         let t = Instant::now();
         let resp = net::fetch(input, &nopts)?;
+        http_status = resp.status;
+        retry_after_s = resp.header("retry-after").and_then(|h| h.trim().parse::<u64>().ok());
         net_log.push(NetEntry { url: resp.final_url.clone(), status: resp.status, ms: t.elapsed().as_millis() as u64, bytes: resp.body.len() });
         if resp.status >= 400 {
             errors.push(format!("HTTP {}", resp.status));
@@ -996,10 +1014,9 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
         let mut jobs: Vec<ScriptJob> = Vec::new();
         for sid in doc.query_all("script", doc.root) {
             let typ = doc.nodes[sid].attr("type").unwrap_or("").to_lowercase();
-            if typ == "application/ld+json" || typ.contains("template") { continue; }
+            if !script_type_executable(&typ) { continue; }
             let is_module = typ.trim() == "module";
             if let Some(src) = doc.nodes[sid].attr("src").map(|s| s.to_string()) {
-                if typ.contains("json") { continue; }
                 jobs.push(ScriptJob::External { url: net::resolve(&final_url, &src), src, module: is_module });
             } else {
                 let code = doc.raw_text(sid);
@@ -1136,7 +1153,7 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
                 ScriptJob::Inline { code, module } => {
                     // js.rs convention: labels starting "module:" evaluate
                     // as ES modules with the remainder as the module URL.
-                    let label = if *module { format!("module:{}#inline{}", final_url, inline_idx) } else { "<inline>".to_string() };
+                    let label = if *module { format!("module:{}#inline{}", final_url, inline_idx) } else if std::env::var_os("DIXIE_DEBUG_LABELS").is_some() { format!("<inline#{}>", inline_idx) } else { "<inline>".to_string() };
                     inline_idx += 1;
                     scripts.push((code.clone(), label));
                 }
@@ -1184,6 +1201,7 @@ fn load_page(input: &str, o: &Opts, actions: Vec<js::Action>) -> Result<Loaded, 
     Ok(Loaded {
         doc, final_url: final_url.clone(), html_source: html, net_log, errors, console,
         scripts_executed: executed, scripts_failed: failed,
+        http_status, retry_after_s,
         render_ms: t_all.elapsed().as_millis() as u64, parse_ms,
         auth: resolved_auth.clone(),
     })
@@ -1301,6 +1319,73 @@ fn collect_page(loaded: &Loaded) -> Page<'_> {
     }
 }
 
+/// Recognize pages that are retailer/bot challenges rather than content.
+/// Patterns are deliberately specific: generic words like "captcha" or a
+/// vendor name in a legitimate page script must not flag a good page.
+fn detect_challenge(html: &str, title: &str, http_status: u16) -> Option<&'static str> {
+    let mut hay = title.to_ascii_lowercase();
+    hay.push('\n');
+    // Full-body markers are considered for compact pages and HTTP error
+    // responses; a large successful page may legitimately embed vendor
+    // scripts/config mentioning a challenge product name.
+    let body = http_status >= 400 || html.len() < 100_000;
+    if body {
+        let head_len = html.len().min(65536);
+        // char_boundary-safe slice
+        let mut end = head_len;
+        while end > 0 && !html.is_char_boundary(end) { end -= 1; }
+        hay.push_str(&html[..end].to_ascii_lowercase());
+    }
+    const PATTERNS: &[(&str, &str)] = &[
+        ("access to this page has been denied", "perimeterx"),
+        ("px-captcha", "perimeterx"),
+        ("just a moment...", "cloudflare"),
+        ("cf-challenge", "cloudflare"),
+        ("cf-chl-", "cloudflare"),
+        ("attention required! | cloudflare", "cloudflare"),
+        ("checking your browser before accessing", "cloudflare"),
+        ("enable javascript and cookies to continue", "cloudflare"),
+        ("robot or human?", "walmart"),
+        ("are you a robot", "captcha"),
+        ("press & hold", "captcha"),
+        ("verify you are human", "captcha"),
+        ("captcha-delivery.com", "datadome"),
+    ];
+    for (pat, vendor) in PATTERNS {
+        if hay.contains(pat) { return Some(vendor); }
+    }
+    None
+}
+
+/// Missing browser globals/APIs reported by the page's scripts.
+fn unsupported_features(errors: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in errors {
+        let Some(pos) = e.find("ReferenceError: ") else { continue; };
+        let rest = &e[pos + "ReferenceError: ".len()..];
+        let name = if let Some(s) = rest.strip_prefix('\'') {
+            s.split('\'').next().unwrap_or("")
+        } else {
+            rest.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("")
+        };
+        let name = name.trim();
+        if !name.is_empty() && !out.iter().any(|x| x == name) { out.push(name.to_string()); }
+    }
+    out
+}
+
+fn render_state(loaded: &Loaded, challenge: Option<&str>, unsupported: &[String]) -> &'static str {
+    if challenge.is_some() { return "challenge"; }
+    if loaded.http_status == 429 { return "throttled"; }
+    if matches!(loaded.http_status, 401 | 403 | 451) { return "blocked"; }
+    if loaded.http_status >= 400 { return "http_error"; }
+    if loaded.scripts_failed > 0 || !loaded.errors.is_empty() {
+        if !unsupported.is_empty() { return "unsupported"; }
+        return "partial";
+    }
+    "complete"
+}
+
 fn page_json(loaded: &Loaded, page: &Page) -> String {
     let mut s = String::new();
     s.push_str("{\n");
@@ -1331,6 +1416,14 @@ fn page_json(loaded: &Loaded, page: &Page) -> String {
     s.push_str(&format!("  \"html\": {},\n", jstr(&loaded.doc.serialize(loaded.doc.root))));
     let errs: Vec<String> = loaded.errors.iter().map(|e| format!("{{\"code\": \"PAGE_ERROR\", \"message\": {}}}", jstr(e))).collect();
     s.push_str(&format!("  \"errors\": [{}],\n", errs.join(", ")));
+    let challenge = detect_challenge(&loaded.html_source, &page.title, loaded.http_status);
+    let unsupported = unsupported_features(&loaded.errors);
+    let state = render_state(loaded, challenge, &unsupported);
+    let challenge_json = challenge.map(jstr).unwrap_or_else(|| "null".to_string());
+    let retry_json = loaded.retry_after_s.map(|n| n.to_string()).unwrap_or_else(|| "null".to_string());
+    let unsupported_json: Vec<String> = unsupported.iter().map(|f| jstr(f)).collect();
+    s.push_str(&format!("  \"diagnostics\": {{\"renderState\": {}, \"httpStatus\": {}, \"retryAfterSeconds\": {}, \"challenge\": {}, \"unsupportedFeatures\": [{}], \"scriptsExecuted\": {}, \"scriptsFailed\": {}}},\n",
+        jstr(state), loaded.http_status, retry_json, challenge_json, unsupported_json.join(", "), loaded.scripts_executed, loaded.scripts_failed));
     let cons: Vec<String> = loaded.console.iter().map(|c| jstr(c)).collect();
     s.push_str(&format!("  \"console\": [{}],\n", cons.join(", ")));
     s.push_str(&format!("  \"_meta\": {{\"renderMs\": {}, \"parseMs\": {}, \"scriptsExecuted\": {}, \"scriptsFailed\": {}, \"engine\": \"dixie-1.0.1\"}}\n", loaded.render_ms, loaded.parse_ms, loaded.scripts_executed, loaded.scripts_failed));
@@ -2075,5 +2168,102 @@ mod tests {
         assert!(st.stopped);
         st.feed(b"<script src=\"/late.js\">");
         assert_eq!(st.handles.lock().unwrap().len(), 0, "stopped scanner must not spawn");
+    }
+
+    #[test]
+    fn script_type_filter_only_executes_js_types() {
+        assert!(script_type_executable(""));
+        assert!(script_type_executable("text/javascript"));
+        assert!(script_type_executable("application/javascript"));
+        assert!(script_type_executable(" TEXT/JAVASCRIPT ; charset=utf-8 "));
+        assert!(script_type_executable("module"));
+        assert!(!script_type_executable("application/json"));
+        assert!(!script_type_executable("application/ld+json"));
+        assert!(!script_type_executable("importmap"));
+        assert!(!script_type_executable("text/template"));
+        assert!(!script_type_executable("text/plain"));
+    }
+
+    #[test]
+    fn data_url_skips_json_script_and_renders_clean() {
+        let html = "<html><body><div id='out'>start</div><script type='application/json'>{bad json data}</script><script>document.getElementById('out').textContent='js ran';</script></body></html>";
+        let encoded: String = html.bytes().map(|b| format!("%{:02X}", b)).collect();
+        let url = format!("data:text/html,{}", encoded);
+        let o = parse_args(&["render".into(), url]);
+        let loaded = load_page(&o.url, &o, vec![]).expect("data url load");
+        let page = collect_page(&loaded);
+        let json = page_json(&loaded, &page);
+        assert!(!json.contains("SyntaxError"), "json data block evaluated as JS: {json}");
+        assert!(json.contains("js ran"), "real JS did not run: {json}");
+        assert!(json.contains("\"renderState\": \"complete\""), "diagnostics missing: {json}");
+    }
+
+    #[test]
+    fn http_429_retry_after_surfaces_in_diagnostics() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = "<html><head><title>Access to this page has been denied</title></head><body><div id='px-captcha'>denied</div></body></html>";
+        let resp = format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nRetry-After: 60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/p");
+        let o = parse_args(&["render".into(), url, "--allow-private".into()]);
+        let loaded = load_page(&o.url, &o, vec![]).expect("429 fixture load");
+        assert_eq!(loaded.http_status, 429);
+        assert_eq!(loaded.retry_after_s, Some(60));
+        let json = page_json(&loaded, &collect_page(&loaded));
+        assert!(json.contains("\"renderState\": \"challenge\""), "{json}");
+        assert!(json.contains("\"challenge\": \"perimeterx\""), "{json}");
+        assert!(json.contains("\"retryAfterSeconds\": 60"), "{json}");
+    }
+
+    fn loaded_for_diag(status: u16, retry: Option<u64>, html: &str, errors: Vec<String>, failed: usize) -> Loaded {
+        let doc = dom::parse_html(html);
+        Loaded {
+            doc, final_url: "https://example.test/p".into(), html_source: html.into(), net_log: vec![],
+            errors, console: vec![], scripts_executed: 0, scripts_failed: failed,
+            http_status: status, retry_after_s: retry, render_ms: 0, parse_ms: 0, auth: vec![],
+        }
+    }
+
+    #[test]
+    fn render_diagnostics_distinguish_states() {
+        // plain 200 with no errors -> complete
+        let l = loaded_for_diag(200, None, "<html><title>Fine</title><body>ok</body></html>", vec![], 0);
+        let j = page_json(&l, &collect_page(&l));
+        assert!(j.contains("\"renderState\": \"complete\""), "{j}");
+        // 429 + challenge body -> challenge (not throttled), retry-after surfaced
+        let l = loaded_for_diag(429, Some(60), "<html><title>Access to this page has been denied</title><body><div id='px-captcha'>denied</div></body></html>", vec!["HTTP 429".into()], 0);
+        let j = page_json(&l, &collect_page(&l));
+        assert!(j.contains("\"renderState\": \"challenge\""), "{j}");
+        assert!(j.contains("\"challenge\": \"perimeterx\""), "{j}");
+        assert!(j.contains("\"retryAfterSeconds\": 60"), "{j}");
+        // plain 429 -> throttled
+        let l = loaded_for_diag(429, Some(120), "<html><title>Slow down</title><body>retry</body></html>", vec!["HTTP 429".into()], 0);
+        let j = page_json(&l, &collect_page(&l));
+        assert!(j.contains("\"renderState\": \"throttled\""), "{j}");
+        assert!(j.contains("\"challenge\": null"), "{j}");
+        assert!(j.contains("\"retryAfterSeconds\": 120"), "{j}");
+        // 403 without challenge -> blocked
+        let l = loaded_for_diag(403, None, "<html><title>Forbidden</title><body>no</body></html>", vec!["HTTP 403".into()], 0);
+        let j = page_json(&l, &collect_page(&l));
+        assert!(j.contains("\"renderState\": \"blocked\""), "{j}");
+        // JS error -> partial; missing global ReferenceError -> unsupported
+        let l = loaded_for_diag(200, None, "<html><body>product $5</body></html>", vec!["<inline>: Error: boom".into()], 1);
+        let j = page_json(&l, &collect_page(&l));
+        assert!(j.contains("\"renderState\": \"partial\""), "{j}");
+        let l = loaded_for_diag(200, None, "<html><body>product $5</body></html>", vec!["<inline>: ReferenceError: 'HTMLElement' is not defined".into()], 1);
+        let j = page_json(&l, &collect_page(&l));
+        assert!(j.contains("\"renderState\": \"unsupported\""), "{j}");
+        assert!(j.contains("\"unsupportedFeatures\": [\"HTMLElement\"]"), "{j}");
+        // Software challenge markers even on 200 are challenges, not content.
+        assert_eq!(detect_challenge("<html><title>Just a moment...</title></html>", "Just a moment...", 403), Some("cloudflare"));
+        assert_eq!(detect_challenge("<html><title>Fine</title><body>A page about captcha research</body></html>", "Fine", 200), None);
     }
 }
