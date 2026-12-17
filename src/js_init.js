@@ -883,19 +883,63 @@ globalThis.__dixieTimers = [];
 })();
 
 // ---------------------------------------------------------------------------
-// crypto (random values; non-cryptographic fallback for rendering/IDs).
+// crypto: Web Crypto subset backed by OS entropy (/dev/urandom via the
+// Rust binding). No Math.random fallback: if the OS source is unavailable,
+// both methods throw NotSupportedError.
 // ---------------------------------------------------------------------------
 (function () {
+  var integerTypedArrays = {
+    Int8Array: 1, Uint8Array: 1, Uint8ClampedArray: 1,
+    Int16Array: 1, Uint16Array: 1,
+    Int32Array: 1, Uint32Array: 1,
+    BigInt64Array: 1, BigUint64Array: 1
+  };
+  function domError(name, message, code) {
+    var e = new Error(message);
+    e.name = name;
+    e.code = code === undefined ? 0 : code;
+    return e;
+  }
+  function secureBytes(n) {
+    var ab = globalThis.__dixieSecureRandom(n);
+    if (!ab) throw domError('NotSupportedError', 'The secure random source is unavailable.', 9);
+    return new Uint8Array(ab);
+  }
+  function isIntegerTypedArray(arr) {
+    if (!arr || typeof ArrayBuffer === 'undefined' || !ArrayBuffer.isView(arr)) return false;
+    var tag = Object.prototype.toString.call(arr);
+    if (tag === '[object DataView]') return false;
+    var m = /^\[object (\w+)\]$/.exec(tag);
+    if (m && integerTypedArrays[m[1]] === 1) return true;
+    var ctor = arr.constructor;
+    return !!(ctor && typeof ctor.name === 'string' && integerTypedArrays[ctor.name] === 1);
+  }
   var c = {};
   c.getRandomValues = function (arr) {
-    if (!arr || typeof arr.length !== 'number') throw new TypeError('getRandomValues requires a typed array');
-    for (var i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256) & (arr.BYTES_PER_ELEMENT === 1 ? 255 : 0xFFFFFFFF);
+    if (!isIntegerTypedArray(arr)) {
+      throw new TypeError("Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not an integer TypedArray");
+    }
+    var len = arr.byteLength;
+    if (len > 65536) {
+      throw domError('QuotaExceededError', 'The requested byte length exceeds the 65536-byte quota.', 22);
+    }
+    if (len === 0) return arr;
+    var src = secureBytes(len);
+    var dst = new Uint8Array(arr.buffer, arr.byteOffset, len);
+    for (var i = 0; i < len; i++) dst[i] = src[i];
     return arr;
   };
   c.randomUUID = function () {
+    var b = secureBytes(16);
+    // RFC 4122 / Web Crypto version 4 and variant 10xx bits.
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
     var hex = '';
-    for (var i = 0; i < 36; i++) hex += i === 8 || i === 13 || i === 18 || i === 23 ? '-' : '0123456789abcdef'.charAt(Math.floor(Math.random() * 16));
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (ch) { var r = Math.floor(Math.random() * 16); return (ch === 'x' ? r : (r & 3) | 8).toString(16); });
+    for (var i = 0; i < 16; i++) {
+      var h = b[i].toString(16);
+      hex += h.length < 2 ? '0' + h : h;
+    }
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
   };
   globalThis.crypto = c;
 })();

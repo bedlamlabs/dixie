@@ -156,7 +156,9 @@ benign fixture `WeakMap.has(123)` after 200 entries.
 `Locale`, `getCanonicalLocales`, `supportedValuesOf`), `btoa`/`atob`,
 `URL`/`URLSearchParams`, `TextEncoder`/`TextDecoder`,
 `AbortController`/`AbortSignal`, `crypto` (`getRandomValues`,
-`randomUUID`), `structuredClone`, `Image`, `customElements`,
+`randomUUID`, OS entropy via `/dev/urandom`; integer TypedArray validation,
+65536-byte quota, RFC 4122 v4 UUID bits, `NotSupportedError` if entropy is
+unavailable — no Math.random fallback), `structuredClone`, `Image`, `customElements`,
 `MutationObserver`, `queueMicrotask`, `requestAnimationFrame`,
 `cancelAnimationFrame`, `clearTimeout`/`clearInterval` (JS wrapper over
 native timers; `setInterval` is now repeating), `Event`/`CustomEvent`/
@@ -227,7 +229,7 @@ already handles); the known SIGSEGV path is eliminated.
 
 ### Verification (2026-12-16)
 
-`cargo test --release` — 75 passed, 0 failed (includes new tests:
+`cargo test --release` — 78 passed, 0 failed (includes new tests:
 weakmap crash regression, browser globals/DOM compat, JSON script type
 filtering, timer cancellation/RAF/microtask, lifecycle events, data-URL
 render diagnostics, state classification). Benign localhost fixtures
@@ -241,8 +243,11 @@ errors remain.
 - `Intl` is an English-oriented approximation (no locale data, exact
 currency/date patterns limited); `Intl.Segmenter` splits code units, not
 full Unicode grapheme clusters.
-- `crypto.getRandomValues`/`randomUUID` use `Math.random` (NOT
-cryptographic; fine for render-time IDs, never for credentials).
+- `crypto` covers only `getRandomValues` and `randomUUID` (no
+`subtle`/`CryptoKey`); both are OS-entropy backed (`/dev/urandom`) and
+throw `NotSupportedError` if entropy is unavailable. `getRandomValues`
+validates integer TypedArrays, enforces the 65536-byte quota, and
+`randomUUID` sets RFC 4122 v4 version/variant bits.
 - `getBoundingClientRect` returns zero rectangles; `canvas.getContext`
 not implemented (returns undefined); `MutationObserver` is a stub;
 `customElements` does not upgrade existing elements.

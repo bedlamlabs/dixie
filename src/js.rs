@@ -91,6 +91,7 @@ extern "C" {
     fn JS_NewPromiseCapability(ctx: *mut JSContext, resolving_funcs: *mut JSValue) -> JSValue;
     fn JS_GetRuntime(ctx: *mut JSContext) -> *mut JSRuntime;
     fn JS_NewArray(ctx: *mut JSContext) -> JSValue;
+    fn JS_NewArrayBufferCopy(ctx: *mut JSContext, buf: *const u8, len: usize) -> JSValue;
     fn JS_SetModuleLoaderFunc(rt: *mut JSRuntime, module_normalize: Option<JSModuleNormalizeFunc>, module_loader: Option<JSModuleLoaderFunc>, opaque: *mut c_void);
     fn JS_ThrowReferenceError(ctx: *mut JSContext, fmt: *const c_char, ...) -> JSValue;
     fn js_malloc(ctx: *mut JSContext, size: usize) -> *mut c_void;
@@ -1659,6 +1660,33 @@ unsafe extern "C" fn store_remove(ctx: *mut JSContext, _this: JSValue, argc: c_i
     if argc >= 1 { let k = to_string(ctx, *argv); with_state(|st| { st.store.remove(&k); }); }
     UNDEFINED
 }
+
+/// Read OS entropy from /dev/urandom (macOS and Linux targets). Returns Err
+/// when unavailable; callers must not silently fall back to Math.random.
+fn os_random_bytes(len: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut buf = vec![0u8; len];
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom: {e}"))?;
+    Ok(buf)
+}
+
+/// Native backing for crypto.getRandomValues/randomUUID: returns a fresh
+/// ArrayBuffer of `len` OS-random bytes (or null when entropy is unavailable
+/// or the request is out of its internal 65536-byte cap). The JS wrapper
+/// performs Web Crypto argument validation and converts null into
+/// NotSupportedError.
+unsafe extern "C" fn secure_random_bytes(ctx: *mut JSContext, _this: JSValue, argc: c_int, argv: *const JSValue) -> JSValue {
+    if argc < 1 { return new_null(); }
+    let len = match to_string(ctx, *argv).trim().parse::<usize>() {
+        Ok(v) if v <= 65536 => v,
+        _ => return new_null(),
+    };
+    match os_random_bytes(len) {
+        Ok(buf) => JS_NewArrayBufferCopy(ctx, buf.as_ptr(), buf.len()),
+        Err(_) => new_null(),
+    }
+}
 fn fetch_payload(url: &str, opts: &net::Options) -> String {
     let t_fetch = Instant::now();
     let result = net::fetch(url, opts);
@@ -2221,6 +2249,7 @@ pub fn execute(doc: &mut Doc, scripts: &[(String, String)], base_url: &str, opts
         set_fn(ctx, global, "__storeGet", store_get, 1);
         set_fn(ctx, global, "__storeSet", store_set, 2);
         set_fn(ctx, global, "__storeRemove", store_remove, 1);
+        set_fn(ctx, global, "__dixieSecureRandom", secure_random_bytes, 1);
         set_fn(ctx, global, "matchMedia", match_media_fn, 1);
         set_fn(ctx, global, "addEventListener", win_add_listener, 2);
         set_fn(ctx, global, "removeEventListener", win_remove_listener, 2);
@@ -3097,5 +3126,49 @@ document.querySelector('span.price').textContent = new Intl.NumberFormat('en-US'
         assert_eq!(doc.title(), "dcl:ok");
         let out_id = doc.find_by_id("out").expect("out");
         assert_eq!(doc.text_content(out_id).trim(), "loaded");
+    }
+
+    #[test]
+    fn crypto_get_random_values_and_uuid_use_os_entropy_with_spec_validation() {
+        let mut doc = crate::dom::parse_html("<html><body><div id=\"out\">x</div></body></html>");
+        let code = r#"
+var u8 = new Uint8Array(32), r = crypto.getRandomValues(u8), nz = 0;
+for (var i = 0; i < u8.length; i++) if (u8[i] !== 0) nz++;
+var i32 = new Int32Array(8); crypto.getRandomValues(i32);
+var nz32 = 0; for (var j = 0; j < i32.length; j++) if (i32[j] !== 0) nz32++;
+var u16 = new Uint16Array(4); crypto.getRandomValues(u16);
+var nz16 = 0; for (var k = 0; k < u16.length; k++) if (u16[k] !== 0) nz16++;
+function errName(fn) { try { fn(); return 'none'; } catch (e) { return e.name || (e.constructor && e.constructor.name) || 'error'; } }
+var floatErr = errName(function(){ crypto.getRandomValues(new Float32Array(4)); });
+var abErr = errName(function(){ crypto.getRandomValues(new ArrayBuffer(4)); });
+var plainErr = errName(function(){ crypto.getRandomValues([1,2,3]); });
+var dvErr = errName(function(){ crypto.getRandomValues(new DataView(new ArrayBuffer(4))); });
+var noArgErr = errName(function(){ crypto.getRandomValues(); });
+var quotaErr = errName(function(){ crypto.getRandomValues(new Uint8Array(65537)); });
+var edge = new Uint8Array(65536); crypto.getRandomValues(edge);
+var zero = new Uint8Array(0); var zeroSame = crypto.getRandomValues(zero) === zero;
+var id1 = crypto.randomUUID(), id2 = crypto.randomUUID();
+var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+var bigOk = true;
+if (typeof BigInt64Array !== 'undefined') { var bg = new BigInt64Array(2); crypto.getRandomValues(bg); bigOk = (bg[0] !== 0n || bg[1] !== 0n); }
+var vals = [r === u8, nz > 0, nz32 > 0, nz16 > 0, floatErr, abErr, plainErr, dvErr, noArgErr, quotaErr, edge.length, zeroSame, uuidRe.test(id1), id1 !== id2, bigOk];
+document.getElementById('out').textContent = vals.join('|');
+"#;
+        let scripts = vec![(code.to_string(), "<inline>".to_string())];
+        let out = execute(&mut doc, &scripts, "https://example.com/", &RunOpts { timeout_ms: 2500, allow_private: false, actions: vec![], auth: vec![] });
+        assert_eq!(out.failed, 0, "errors: {:?}", out.errors);
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        let txt = doc.text_content(doc.root);
+        assert_eq!(txt.trim(), "true|true|true|true|TypeError|TypeError|TypeError|TypeError|TypeError|QuotaExceededError|65536|true|true|true|true", "got: {txt}");
+    }
+
+    #[test]
+    fn os_random_bytes_are_available_and_nonidentical() {
+        let a = os_random_bytes(32).expect("/dev/urandom must be readable on this platform");
+        let b = os_random_bytes(32).expect("/dev/urandom read 2");
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert_ne!(a, b, "two OS random reads must not be identical");
+        assert_eq!(os_random_bytes(0).unwrap().len(), 0);
     }
 }
